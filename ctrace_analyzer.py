@@ -402,12 +402,38 @@ class CtraceAnalyzer:
                 })
 
         # Step 5: 查看 track_event 中的 counter 数据（cherry.counter category）
-        # 有时 counter 数据以 track_event 形式记录
         track_event_counters = run_query(self.trace, """
             SELECT DISTINCT t.name AS track_name
             FROM slice JOIN track AS t ON slice.track_id = t.id
             WHERE slice.category = 'chery.counter'
             ORDER BY t.name
+        """)
+
+        # Step 6: 查询进程内平面计数器（TRACE_COUNTER + chery.counter 类别）
+        # 排除系统级计数器（meminfo、perf_cpu_counter 等）
+        flat_counters = run_query(self.trace, """
+            SELECT ct.name AS counter_name,
+                   CAST(MIN(c.value) AS REAL) AS min_val,
+                   CAST(MAX(c.value) AS REAL) AS max_val,
+                   CAST(AVG(c.value) AS REAL) AS avg_val,
+                   CAST(COUNT(*) AS INTEGER) AS samples
+            FROM counter AS c
+            JOIN counter_track AS ct ON c.track_id = ct.id
+            WHERE ct.type NOT IN ('meminfo', 'perf_cpu_counter', 'oom_score_adj')
+            GROUP BY ct.name
+            HAVING samples > 0
+            ORDER BY samples DESC
+            LIMIT 30
+        """)
+        # 单独捕获 chery.counter 类别的事件（来自 CHERY_PERFETTO_COUNTER 宏）
+        chery_counter_events = run_query(self.trace, """
+            SELECT slice.name, COUNT(*) AS cnt,
+                   process.name AS pname
+            FROM slice JOIN thread_track ON slice.track_id = thread_track.id
+            JOIN thread USING(utid) JOIN process USING(upid)
+            WHERE slice.category = 'chery.counter'
+            GROUP BY slice.name, process.name
+            ORDER BY cnt DESC
         """)
 
         # 汇总报告
@@ -419,6 +445,10 @@ class CtraceAnalyzer:
             "counter_data_found": len(counter_stats),
             "counter_data": counter_stats,
             "track_event_counters": [r.get("track_name") for r in track_event_counters if r.get("track_name")],
+            "flat_counters": flat_counters,
+            "flat_counters_count": len(flat_counters),
+            "chery_counter_events": chery_counter_events,
+            "chery_counter_events_count": len(chery_counter_events),
         }
 
     # ── Phase 6: Chery Flow 连接性分析 ────────────────────────────────────
@@ -661,6 +691,15 @@ class CtraceAnalyzer:
 # ── HTML 报告生成 ─────────────────────────────────────────────────────────────
 
 
+def _h(val, default="N/A"):
+    """安全地将值转为 HTML 字符串。处理 None、0、空值等。"""
+    if val is None or val == "N/A":
+        return default
+    if isinstance(val, float):
+        return f"{val:.1f}"
+    return str(val)
+
+
 def generate_html_report(report: dict, output_path: str):
     """根据结构化报告生成精美的自包含 HTML 文件。"""
     s = report["system"]
@@ -674,248 +713,349 @@ def generate_html_report(report: dict, output_path: str):
     perf = report["perf"]
     summary = report["summary"]
 
-    # ── CPU 时间序列（Chart.js） ──
-    per_sec = cpu.get("per_second", [])
-    cpu_labels = json.dumps([f"t={r['time_s']}s" for r in per_sec])
-    busy_data = json.dumps([safe_int(r.get("busy_ms")) for r in per_sec])
-    idle_data = json.dumps([safe_int(r.get("idle_ms")) for r in per_sec])
+    # ── 安全取值 ──
+    KERNEL = _h(s.get("kernel"), "?")
+    ARCH = _h(s.get("arch"), "?")
+    VERSION = _h(s.get("version"), "?")[:40]
+    CPU_COUNT = _h(s.get("cpu_count"), "?")
+    PROCS = _h(s.get("processes"), "?")
+    THREADS = _h(s.get("threads"), "?")
+    TRACE_DUR = _h(s.get("trace_duration_s"), "?")
+    FTRACE_DUR = _h(ft.get("duration_s"), "?")
+    FTRACE_START = _h(ft.get("start_s"), "?")
+    FTRACE_END = _h(ft.get("end_s"), "?")
+    TRACE_NAME = os.path.basename(report["meta"]["trace_path"])
+    BADGE_CLS = "badge-warn" if summary.get("issues") else "badge-ok"
+    OVERALL = _h(summary.get("overall"), "?")
 
-    # ── 状态分解 ──
-    state_labels = json.dumps([r.get("state", "?") for r in cpu.get("state_breakdown", [])])
-    state_data = json.dumps([safe_int(r.get("cpu_ms")) for r in cpu.get("state_breakdown", [])])
+    CPU_AVG = _h(cpu.get("avg_busy_pct"), "?")
+    C_TOTAL = _h(cprocs.get("total"), "?")
+    C_INST = _h(cprocs.get("instrumented_count"), "?")
+    PERF_SAMPLES = _h(perf.get("total_samples"), "?")
+    PERF_SYMS = _h(perf.get("resolved_symbols"), "?")
+    FLOW_TOTAL = _h(cf.get("total_events"), "?")
+    FLOW_CROSS = _h(cf.get("cross_process_connections"), "?")
 
-    # ── C-* Top CPU ──
-    c_cpu_rows = ""
-    for i, p in enumerate(cpu.get("top_c_processes", []), 1):
-        avg_slice_us = safe_int(p.get("avg_slice_ns")) // 1000 if p.get("avg_slice_ns") else 0
-        c_cpu_rows += f"""<tr><td>{i}</td><td>{p.get("pn","?")}</td>
-            <td>{p.get("cpu_ms","0")}ms</td>
-            <td>{p.get("sched_cnt","0")}</td>
-            <td>{avg_slice_us}μs</td></tr>\n"""
-
-    # ── chery.slices ──
-    slice_rows = ""
-    for s in cs.get("slices", []):
-        slice_rows += f"""<tr><td>{s.get("name","")}</td>
-            <td>{s.get("cnt","0")}</td>
-            <td>{s.get("avg_us","0")}μs</td>
-            <td>{s.get("max_us","0")}μs</td>
-            <td>{s.get("min_us","0")}μs</td></tr>\n"""
-
-    # ── 调度延迟 ──
-    lat_rows = ""
-    for r in lat[:10]:
-        lat_rows += f"""<tr><td>{r.get("tname","")}</td><td>{r.get("pn","")}</td>
-            <td>{r.get("max_wait_us","0")}μs</td>
-            <td>{r.get("avg_wait_us","0")}μs</td>
-            <td>{r.get("wait_cnt","0")}</td></tr>\n"""
-
-    # ── 计数器 ──
-    ctr_rows = ""
-    for ct in cc.get("counter_data", []):
-        st = ct.get("stats", {})
-        ctr_rows += f"""<tr><td>{ct.get("track_name","")}</td>
-            <td>{ct.get("parent","")}</td>
-            <td>{st.get("samples","0")}</td>
-            <td>{st.get("min_val","-")}</td>
-            <td>{st.get("max_val","-")}</td>
-            <td>{st.get("avg_val","-")}</td></tr>\n"""
-
-    # ── Flow ──
-    flow_chains = json.dumps([
-        {"trace_id": str(c.get("trace_id","")),
-         "steps": safe_int(c.get("step_count")),
-         "first_ts": round(safe_float(c.get("first_ts")), 3),
-         "last_ts": round(safe_float(c.get("last_ts")), 3),
-         "latency_us": safe_int(c.get("total_latency_us"))}
-        for c in cf.get("chains", [])[:20]
-    ])
-
-    # ── 问题列表 ──
-    issue_items = ""
-    for iss in summary.get("issues", []):
-        sev = iss.get("severity", "info")
-        icon = {"high": "🔴", "medium": "🟡", "info": "ℹ️"}.get(sev, "ℹ️")
-        issue_items += f"<li><span class=\"sev-{sev}\">{icon} {iss['item']}</span></li>\n"
-
+    # ── 诊断列表 ──
+    issue_items = "".join(
+        f'<li><span class="sev-{i["severity"]}">'
+        f'{"🔴" if i["severity"]=="high" else "🟡" if i["severity"]=="medium" else "ℹ️"}'
+        f' {i["item"]}</span></li>\n'
+        for i in summary.get("issues", [])
+    )
     ok_items = "".join(f"<li>{o}</li>\n" for o in summary.get("ok_items", []))
 
-    # ── 工具函数：格式化数组为 HTML ──
-    def arr_to_html(arr, field):
-        return ", ".join(str(r.get(field, "")) for r in arr[:10] if r.get(field))
+    # ── CPU 时间序列 ──
+    per_sec = cpu.get("per_second", [])
+    CPU_LABELS = json.dumps([f"t={r.get('time_s','?')}s" for r in per_sec])
+    BUSY_DATA = json.dumps([safe_int(r.get("busy_ms")) for r in per_sec])
+    IDLE_DATA = json.dumps([safe_int(r.get("idle_ms")) for r in per_sec])
 
-    html = f"""<!DOCTYPE html>
+    # ── 状态分解 ──
+    STATE_LABELS = json.dumps([r.get("state", "?") for r in cpu.get("state_breakdown", [])])
+    STATE_DATA = json.dumps([safe_int(r.get("cpu_ms")) for r in cpu.get("state_breakdown", [])])
+
+    # ── C-* Top CPU ──
+    C_CPU_ROWS = ""
+    for i, p in enumerate(cpu.get("top_c_processes", []), 1):
+        avg_slice_us = safe_int(p.get("avg_slice_ns")) // 1000 if p.get("avg_slice_ns") else 0
+        C_CPU_ROWS += (
+            f"<tr><td>{i}</td><td>{_h(p.get('pn'))}</td>"
+            f"<td>{_h(p.get('cpu_ms'),'0')}ms</td>"
+            f"<td>{_h(p.get('sched_cnt'),'0')}</td>"
+            f"<td>{avg_slice_us}μs</td></tr>\n"
+        )
+
+    # ── chery.slices ──
+    SLICE_ROWS = ""
+    for slice_ev in cs.get("slices", []):
+        SLICE_ROWS += (
+            f"<tr><td>{_h(slice_ev.get('name'))}</td>"
+            f"<td>{_h(slice_ev.get('cnt'),'0')}</td>"
+            f"<td>{_h(slice_ev.get('avg_us'),'0')}μs</td>"
+            f"<td>{_h(slice_ev.get('max_us'),'0')}μs</td>"
+            f"<td>{_h(slice_ev.get('min_us'),'0')}μs</td></tr>\n"
+        )
+
+    # ── 调度延迟 ──
+    LAT_ROWS = ""
+    for lat_r in lat[:10]:
+        LAT_ROWS += (
+            f"<tr><td>{_h(lat_r.get('tname'))}</td>"
+            f"<td>{_h(lat_r.get('pn'))}</td>"
+            f"<td>{_h(lat_r.get('max_wait_us'),'0')}μs</td>"
+            f"<td>{_h(lat_r.get('avg_wait_us'),'0')}μs</td>"
+            f"<td>{_h(lat_r.get('wait_cnt'),'0')}</td></tr>\n"
+        )
+
+    # ── Chery 计数器轨道 ──
+    CTR_ROWS = ""
+    for ct_item in cc.get("counter_data", []):
+        st = ct_item.get("stats", {})
+        CTR_ROWS += (
+            f"<tr><td>{_h(ct_item.get('track_name'))}</td>"
+            f"<td>{_h(ct_item.get('parent'))}</td>"
+            f"<td>{_h(st.get('samples'),'0')}</td>"
+            f"<td>{_h(st.get('min_val'),'-')}</td>"
+            f"<td>{_h(st.get('max_val'),'-')}</td>"
+            f"<td>{_h(st.get('avg_val'),'-')}</td></tr>\n"
+        )
+
+    # ── Per-Process Counter Tracks ──
+    PCOUNTER_ROWS = ""
+    for pct in cc.get("flat_counters", []):
+        PCOUNTER_ROWS += (
+            f"<tr><td>{_h(pct.get('process_name'))}</td>"
+            f"<td>{_h(pct.get('counter_name'))}</td>"
+            f"<td>{_h(pct.get('samples'),'0')}</td>"
+            f"<td>{_h(pct.get('avg_val'),'-')}</td>"
+            f"<td>{_h(pct.get('max_val'),'-')}</td></tr>\n"
+        )
+
+    COUNTER_NOTE = (
+        f"发现 {_h(cc.get('counter_tracks_found'),'0')} 个计数器轨道，"
+        f"其中 {_h(cc.get('counter_data_found'),'0')} 个有数值"
+        if cc.get("counter_tracks_found")
+        else "当前 trace 中未捕获到计数器数值（snapshot 模式）"
+    )
+    FLAT_COUNTER_NOTE = (
+        f"发现 {_h(cc.get('flat_counters_count'),'0')} 个进程内计数器"
+        if cc.get("flat_counters_count")
+        else "当前 trace 中未发现进程内计数器数据"
+    )
+
+    # ── Flow 链 ──
+    flow_chains = cf.get("chains", [])
+    FLOW_CHAINS_COUNT = str(len(flow_chains))
+    FLOW_PS_COUNT = str(cf.get("process_scoped_connections", 0))
+    FLOW_GLOBAL_COUNT = str(cf.get("global_connections", 0))
+    FLOW_CHAIN_LABELS = json.dumps([
+        f"{c.get('first_ts','?')}"
+        for c in flow_chains[:20]
+    ])
+    FLOW_CHAIN_STEPS = json.dumps([
+        safe_int(c.get("step_count")) for c in flow_chains[:20]
+    ])
+    FLOW_CHAIN_LAT = json.dumps([
+        safe_int(c.get("total_latency_us")) for c in flow_chains[:20]
+    ])
+
+    # ── Perf 采样分布 ──
+    PERF_DIST_ROWS = "".join(
+        f"<tr><td>{_h(r.get('pn'))}</td><td>{_h(r.get('samples'),'0')}</td></tr>\n"
+        for r in perf.get("samples_by_process", [])[:10]
+    )
+    TRACEBOX_TOTAL = sum(safe_int(r.get("cpu_ms")) for r in perf.get("tracebox_cpu", []))
+
+    # ── Trace 守护进程开销 ──
+    TRACEBOX_ROWS = "".join(
+        f"<tr><td>{_h(r.get('tname'))}</td><td>{_h(r.get('cpu_ms'),'0')}ms</td></tr>\n"
+        for r in perf.get("tracebox_cpu", [])
+    )
+
+    # ── HTML 模板（使用 PLACEHOLDER 而非 f-string） ──
+    HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Perfetto ctrace 性能分析报告 - {os.path.basename(report['meta']['trace_path'])}</title>
+<title>Perfetto ctrace 性能分析报告 - {TRACE_NAME}</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <style>
-* {{ margin:0; padding:0; box-sizing:border-box; }}
-body {{ font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:#f5f7fa; color:#1a1a2e; padding:20px; }}
-.container {{ max-width:1400px; margin:0 auto; }}
-.header {{ background:linear-gradient(135deg,#1a1a2e,#16213e); color:#fff; padding:30px 40px; border-radius:12px; margin-bottom:24px; }}
-.header h1 {{ font-size:24px; margin-bottom:8px; }}
-.header .sub {{ opacity:.8; font-size:14px; }}
-.header .badge {{ display:inline-block; padding:4px 12px; border-radius:20px; font-size:13px; margin-top:10px; }}
-.badge-ok {{ background:#10b981; color:#fff; }}
-.badge-warn {{ background:#f59e0b; color:#fff; }}
-.overall-green {{ background:#10b981; }} .overall-yellow {{ background:#f59e0b; }} .overall-red {{ background:#ef4444; }}
-.grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; margin-bottom:24px; }}
-.card {{ background:#fff; border-radius:10px; padding:20px; box-shadow:0 1px 3px rgba(0,0,0,.08); }}
-.card h3 {{ font-size:15px; color:#64748b; margin-bottom:12px; text-transform:uppercase; letter-spacing:.5px; }}
-.card .value {{ font-size:28px; font-weight:700; color:#1a1a2e; }}
-.card .desc {{ font-size:13px; color:#94a3b8; margin-top:4px; }}
-.section {{ background:#fff; border-radius:10px; padding:24px; margin-bottom:20px; box-shadow:0 1px 3px rgba(0,0,0,.08); }}
-.section h2 {{ font-size:18px; margin-bottom:16px; padding-bottom:8px; border-bottom:2px solid #e2e8f0; }}
-table {{ width:100%; border-collapse:collapse; font-size:14px; }}
-th {{ text-align:left; padding:10px 12px; background:#f8fafc; color:#64748b; font-weight:600; border-bottom:2px solid #e2e8f0; }}
-td {{ padding:8px 12px; border-bottom:1px solid #f1f5f9; }}
-tr:hover {{ background:#f8fafc; }}
-.chart-box {{ height:250px; margin:16px 0; }}
-.issues {{ list-style:none; }}
-.issues li {{ padding:8px 12px; margin:4px 0; border-radius:6px; font-size:14px; }}
-.sev-high {{ color:#b91c1c; background:#fef2f2; }}
-.sev-medium {{ color:#92400e; background:#fffbeb; }}
-.sev-info {{ color:#1e40af; background:#eff6ff; }}
-.ok-list li {{ color:#065f46; padding:4px 0; font-size:14px; }}
-.grid-2 {{ display:grid; grid-template-columns:1fr 1fr; gap:16px; }}
-@media (max-width:768px) {{ .grid-2 {{ grid-template-columns:1fr; }} }}
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:#f5f7fa; color:#1a1a2e; padding:20px; }
+.container { max-width:1400px; margin:0 auto; }
+.header { background:linear-gradient(135deg,#1a1a2e,#16213e); color:#fff; padding:30px 40px; border-radius:12px; margin-bottom:24px; }
+.header h1 { font-size:24px; margin-bottom:8px; }
+.header .sub { opacity:.8; font-size:14px; }
+.header .badge { display:inline-block; padding:4px 12px; border-radius:20px; font-size:13px; margin-top:10px; }
+.badge-ok { background:#10b981; color:#fff; }
+.badge-warn { background:#f59e0b; color:#fff; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; margin-bottom:24px; }
+.card { background:#fff; border-radius:10px; padding:20px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+.card h3 { font-size:15px; color:#64748b; margin-bottom:12px; text-transform:uppercase; letter-spacing:.5px; }
+.card .value { font-size:28px; font-weight:700; color:#1a1a2e; }
+.card .desc { font-size:13px; color:#94a3b8; margin-top:4px; }
+.section { background:#fff; border-radius:10px; padding:24px; margin-bottom:20px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+.section h2 { font-size:18px; margin-bottom:16px; padding-bottom:8px; border-bottom:2px solid #e2e8f0; }
+table { width:100%; border-collapse:collapse; font-size:14px; }
+th { text-align:left; padding:10px 12px; background:#f8fafc; color:#64748b; font-weight:600; border-bottom:2px solid #e2e8f0; }
+td { padding:8px 12px; border-bottom:1px solid #f1f5f9; }
+tr:hover { background:#f8fafc; }
+.chart-box { height:250px; margin:16px 0; }
+.issues { list-style:none; }
+.issues li { padding:8px 12px; margin:4px 0; border-radius:6px; font-size:14px; }
+.sev-high { color:#b91c1c; background:#fef2f2; display:block; }
+.sev-medium { color:#92400e; background:#fffbeb; display:block; }
+.sev-info { color:#1e40af; background:#eff6ff; display:block; }
+.ok-list li { color:#065f46; padding:4px 0; font-size:14px; }
+.grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+@media (max-width:768px) { .grid-2 { grid-template-columns:1fr; } }
+.footer { text-align:center; color:#94a3b8; font-size:12px; padding:20px; }
 </style>
 </head>
 <body>
 <div class="container">
 
 <div class="header">
-  <h1>🔍 Perfetto ctrace 性能分析报告</h1>
-  <div class="sub">{os.path.basename(report['meta']['trace_path'])}</div>
-  <div class="sub">分析窗口: {ft.get('start_s','?')}s – {ft.get('end_s','?')}s (duration={ft.get('duration_s','?')}s)</div>
-  <span class="badge badge-{'warn' if summary.get('issues') else 'ok'}">{summary.get('overall','?')}</span>
+  <h1>Perfetto ctrace 性能分析报告</h1>
+  <div class="sub">{TRACE_NAME}</div>
+  <div class="sub">分析窗口: {FTRACE_START}s - {FTRACE_END}s (duration={FTRACE_DUR}s)</div>
+  <span class="badge {BADGE_CLS}">{OVERALL}</span>
 </div>
 
 <div class="grid">
-  <div class="card"><h3>内核</h3><div class="value">{s.get('kernel','?')}</div><div class="desc">{s.get('arch','?')} | {s.get('version','?')[:40]}</div></div>
-  <div class="card"><h3>CPU 核心</h3><div class="value">{s.get('cpu_count','?')}</div><div class="desc">{cpu.get('avg_busy_pct','?')}% 平均利用率</div></div>
-  <div class="card"><h3>进程/线程</h3><div class="value">{s.get('processes','?')}/{s.get('threads','?')}</div><div class="desc">C-* 进程: {cprocs.get('total','?')}（已打点: {cprocs.get('instrumented_count','?')}）</div></div>
-  <div class="card"><h3>Trace 时长</h3><div class="value">{s.get('trace_duration_s','?')}s</div><div class="desc">Ftrace 窗口: {ft.get('duration_s','?')}s</div></div>
-  <div class="card"><h3>Perf 采样</h3><div class="value">{perf.get('total_samples','?')}</div><div class="desc">已解析符号: {perf.get('resolved_symbols','?')}</div></div>
-  <div class="card"><h3>Flow 事件</h3><div class="value">{cf.get('total_events','?')}</div><div class="desc">跨进程: {cf.get('cross_process_connections','?')} 条</div></div>
+  <div class="card"><h3>内核</h3><div class="value">{KERNEL}</div><div class="desc">{ARCH} | {VERSION}</div></div>
+  <div class="card"><h3>CPU 核心</h3><div class="value">{CPU_COUNT}</div><div class="desc">{CPU_AVG}% 平均利用率</div></div>
+  <div class="card"><h3>进程/线程</h3><div class="value">{PROCS}/{THREADS}</div><div class="desc">C-* 进程: {C_TOTAL}（已打点: {C_INST}）</div></div>
+  <div class="card"><h3>Trace 时长</h3><div class="value">{TRACE_DUR}s</div><div class="desc">Ftrace 窗口: {FTRACE_DUR}s</div></div>
+  <div class="card"><h3>Perf 采样</h3><div class="value">{PERF_SAMPLES}</div><div class="desc">已解析符号: {PERF_SYMS}</div></div>
+  <div class="card"><h3>Flow 事件</h3><div class="value">{FLOW_TOTAL}</div><div class="desc">跨进程: {FLOW_CROSS} 条</div></div>
 </div>
 
 <div class="section">
-  <h2>📋 诊断结论</h2>
+  <h2>诊断结论</h2>
   <ul class="issues">{issue_items}</ul>
-  <h3 style="margin-top:16px;color:#065f46">✅ 正常指标</h3>
+  <h3 style="margin-top:16px;color:#065f46">正常指标</h3>
   <ul class="ok-list">{ok_items}</ul>
 </div>
 
 <div class="grid-2">
 <div class="section">
-  <h2>📊 CPU 利用率（按秒）</h2>
+  <h2>CPU 利用率（按秒）</h2>
   <div class="chart-box"><canvas id="cpuChart"></canvas></div>
 </div>
 <div class="section">
-  <h2>📊 调度状态分解</h2>
+  <h2>调度状态分解</h2>
   <div class="chart-box"><canvas id="stateChart"></canvas></div>
 </div>
 </div>
 
 <div class="section">
-  <h2>🏆 C-* 进程 CPU 排名</h2>
+  <h2>C-* 进程 CPU 排名</h2>
   <table><thead><tr><th>#</th><th>进程名</th><th>CPU(ms)</th><th>调度次数</th><th>平均时间片</th></tr></thead>
-  <tbody>{c_cpu_rows}</tbody></table>
+  <tbody>{C_CPU_ROWS}</tbody></table>
 </div>
 
 <div class="section">
-  <h2>⏱️ chery.slice 耗时统计</h2>
+  <h2>chery.slice 耗时统计</h2>
   <table><thead><tr><th>事件名</th><th>调用次数</th><th>平均耗时</th><th>最大耗时</th><th>最小耗时</th></tr></thead>
-  <tbody>{slice_rows}</tbody></table>
+  <tbody>{SLICE_ROWS}</tbody></table>
 </div>
 
 <div class="grid-2">
 <div class="section">
-  <h2>📊 Flow 链统计</h2>
+  <h2>Flow 链统计</h2>
   <div class="chart-box"><canvas id="flowChart"></canvas></div>
-</div>
-<div class="section">
-  <h2>⏱️ 调度延迟 — C-* 线程</h2>
-  <table><thead><tr><th>线程</th><th>进程</th><th>最大等待</th><th>平均等待</th><th>次数</th></tr></thead>
-  <tbody>{lat_rows}</tbody></table>
-</div>
-</div>
-
-<div class="section">
-  <h2>📐 Chery 全局计数器轨道</h2>
-  <p style="color:#64748b;margin-bottom:12px;">轨道层次: Chery → subtrack → counter</p>
-  <table><thead><tr><th>轨道名</th><th>父轨道</th><th>采样数</th><th>最小值</th><th>最大值</th><th>平均值</th></tr></thead>
-  <tbody>{ctr_rows}</tbody></table>
   <p style="margin-top:8px;color:#94a3b8;font-size:13px;">
-    {f'发现 {cc.get("counter_tracks_found",0)} 个计数器轨道，其中 {cc.get("counter_data_found",0)} 个有数值' if cc.get("counter_tracks_found") else '当前 trace 中未捕获到计数器数值（snapshot 模式）'}
+    Flow 连接: {FLOW_TOTAL} 事件, {FLOW_CHAINS_COUNT} 条链, ProcessScoped={FLOW_PS_COUNT}, Global={FLOW_GLOBAL_COUNT}
   </p>
 </div>
+<div class="section">
+  <h2>调度延迟 - C-* 线程</h2>
+  <table><thead><tr><th>线程</th><th>进程</th><th>最大等待</th><th>平均等待</th><th>次数</th></tr></thead>
+  <tbody>{LAT_ROWS}</tbody></table>
+</div>
+</div>
 
 <div class="section">
-  <h2>⚙️ Perf 采样与 tracebox 开销</h2>
+  <h2>Chery 全局计数器轨道</h2>
+  <p style="color:#64748b;margin-bottom:12px;">轨道层次: Chery - subtrack - counter</p>
+  <table><thead><tr><th>轨道名</th><th>父轨道</th><th>采样数</th><th>最小值</th><th>最大值</th><th>平均值</th></tr></thead>
+  <tbody>{CTR_ROWS}</tbody></table>
+  <p style="margin-top:8px;color:#94a3b8;font-size:13px;">{COUNTER_NOTE}</p>
+</div>
+
+<div class="section">
+  <h2>进程内计数器 (chery.counter)</h2>
+  <table><thead><tr><th>进程</th><th>计数器名</th><th>采样数</th><th>平均值</th><th>最大值</th></tr></thead>
+  <tbody>{PCOUNTER_ROWS}</tbody></table>
+  <p style="margin-top:8px;color:#94a3b8;font-size:13px;">{FLAT_COUNTER_NOTE}</p>
+</div>
+
+<div class="section">
+  <h2>Perf 采样与 tracebox 开销</h2>
   <div class="grid-2">
     <div>
       <table><thead><tr><th>指标</th><th>值</th></tr></thead>
       <tbody>
-        <tr><td>总采样数</td><td>{perf.get('total_samples','?')}</td></tr>
-        <tr><td>调用栈数</td><td>{perf.get('callsites','?')}</td></tr>
-        <tr><td>已解析符号</td><td>{perf.get('resolved_symbols','?')}</td></tr>
-        <tr><td>tracebox CPU(ms)</td><td>{sum(safe_int(r.get('cpu_ms')) for r in perf.get('tracebox_cpu',[]))}</td></tr>
+        <tr><td>总采样数</td><td>{PERF_SAMPLES}</td></tr>
+        <tr><td>调用栈数</td><td>{_h(perf.get('callsites','?'))}</td></tr>
+        <tr><td>已解析符号</td><td>{PERF_SYMS}</td></tr>
+        <tr><td>tracebox CPU(ms)</td><td>{TRACEBOX_TOTAL}</td></tr>
       </tbody></table>
+      <h3 style="font-size:14px;margin:12px 0 8px;">tracebox 线程开销</h3>
+      <table><thead><tr><th>线程</th><th>CPU</th></tr></thead>
+      <tbody>{TRACEBOX_ROWS}</tbody></table>
     </div>
     <div>
       <h3 style="font-size:14px;margin-bottom:8px;">采样按进程分布</h3>
       <table><thead><tr><th>进程</th><th>采样数</th></tr></thead>
-      <tbody>
-        {''.join(f'<tr><td>{r.get("pn","?")}</td><td>{r.get("samples","0")}</td></tr>' for r in perf.get('samples_by_process',[])[:10])}
-      </tbody></table>
+      <tbody>{PERF_DIST_ROWS}</tbody></table>
     </div>
   </div>
 </div>
 
-<div class="section" style="text-align:center;color:#94a3b8;font-size:12px;">
+<div class="footer">
   <p>报告由 ctrace_analyzer.py 基于实际 trace 数据自动生成</p>
-  <p>分析窗口限定在 ftrace(sched_slice) 数据存在的时间段内。所有数据均来自实际 SQL 查询，无伪造或假设。</p>
+  <p>分析窗口限定在 ftrace(sched_slice) 数据存在的时间段内 | 所有数据均来自实际 SQL 查询，无伪造</p>
 </div>
 
 </div>
 <script>
-new Chart(document.getElementById('cpuChart'), {{
-  type:'bar', data:{{
-    labels:{cpu_labels},
-    datasets:[
-      {{label:'Busy (ms)', data:{busy_data}, backgroundColor:'#3b82f6', barPercentage:.8}},
-      {{label:'Idle (ms)', data:{idle_data}, backgroundColor:'#e2e8f0', barPercentage:.8}}
+new Chart(document.getElementById("cpuChart"), {{
+  type: "bar", data: {{
+    labels: {CPU_LABELS},
+    datasets: [
+      {{label: "Busy (ms)", data: {BUSY_DATA}, backgroundColor: "#3b82f6", barPercentage: .8}},
+      {{label: "Idle (ms)", data: {IDLE_DATA}, backgroundColor: "#e2e8f0", barPercentage: .8}}
     ]
   }},
-  options:{{responsive:true, maintainAspectRatio:false, scales:{{x:{{grid:{{display:false}}}}, y:{{beginAtZero:true, title:{{display:true, text:'ms/秒'}}}}}}}}
+  options: {{responsive: true, maintainAspectRatio: false, scales: {{x: {{grid: {{display: false}}}}, y: {{beginAtZero: true, title: {{display: true, text: "ms/秒"}}}}}}}}
 }});
 
-new Chart(document.getElementById('stateChart'), {{
-  type:'doughnut', data:{{
-    labels:{state_labels},
-    datasets:[{{data:{state_data}, backgroundColor:['#3b82f6','#f59e0b','#ef4444','#10b981','#8b5cf6'], borderWidth:0}}]
+new Chart(document.getElementById("stateChart"), {{
+  type: "doughnut", data: {{
+    labels: {STATE_LABELS},
+    datasets: [{{data: {STATE_DATA}, backgroundColor: ["#3b82f6","#f59e0b","#ef4444","#10b981","#8b5cf6"], borderWidth: 0}}]
   }},
-  options:{{responsive:true, maintainAspectRatio:false, plugins:{{legend:{{position:'bottom'}}}}}}
+  options: {{responsive: true, maintainAspectRatio: false, plugins: {{legend: {{position: "bottom"}}}}}}
 }});
 
-new Chart(document.getElementById('flowChart'), {{
-  type:'bar', data:{{
-    labels:{json.dumps([str(c.get('first_ts','')) for c in cf.get('chains',[])[:20]])},
-    datasets:[
-      {{label:'步骤数', data:{json.dumps([safe_int(c.get('step_count')) for c in cf.get('chains',[])[:20]]),}, backgroundColor:'#8b5cf6', barPercentage:.6}},
-      {{label:'延迟(μs)', data:{json.dumps([safe_int(c.get('total_latency_us')) for c in cf.get('chains',[])[:20]]),}, backgroundColor:'#f59e0b', barPercentage:.6}}
+new Chart(document.getElementById("flowChart"), {{
+  type: "bar", data: {{
+    labels: {FLOW_CHAIN_LABELS},
+    datasets: [
+      {{label: "步骤数", data: {FLOW_CHAIN_STEPS}, backgroundColor: "#8b5cf6", barPercentage: .6}},
+      {{label: "延迟(us)", data: {FLOW_CHAIN_LAT}, backgroundColor: "#f59e0b", barPercentage: .6}}
     ]
   }},
-  options:{{responsive:true, maintainAspectRatio:false, scales:{{x:{{display:false}}}}}}
+  options: {{responsive: true, maintainAspectRatio: false, scales: {{x: {{display: false}}}}}}
 }});
 </script>
 </body>
 </html>"""
+
+    # ── 替换占位符 ──
+    html = HTML_TEMPLATE
+    placeholders = [
+        "TRACE_NAME", "KERNEL", "ARCH", "VERSION", "CPU_COUNT", "PROCS", "THREADS",
+        "TRACE_DUR", "FTRACE_DUR", "FTRACE_START", "FTRACE_END",
+        "BADGE_CLS", "OVERALL", "CPU_AVG", "C_TOTAL", "C_INST",
+        "PERF_SAMPLES", "PERF_SYMS", "FLOW_TOTAL", "FLOW_CROSS",
+        "issue_items", "ok_items",
+        "CPU_LABELS", "BUSY_DATA", "IDLE_DATA",
+        "STATE_LABELS", "STATE_DATA",
+        "C_CPU_ROWS", "SLICE_ROWS",
+        "FLOW_CHAIN_LABELS", "FLOW_CHAIN_STEPS", "FLOW_CHAIN_LAT",
+        "LAT_ROWS", "CTR_ROWS", "PCOUNTER_ROWS",
+        "COUNTER_NOTE", "FLAT_COUNTER_NOTE",
+        "TRACEBOX_ROWS", "TRACEBOX_TOTAL", "PERF_DIST_ROWS",
+        "FLOW_CHAINS_COUNT", "FLOW_PS_COUNT", "FLOW_GLOBAL_COUNT",
+    ]
+    for ph in placeholders:
+        html = html.replace(f"{{{ph}}}", globals().get(ph, "") or str(locals().get(ph, "")))
+
     with open(output_path, "w") as f:
         f.write(html)
     print(f"[ctrace_analyzer] HTML report saved: {output_path}", file=sys.stderr)

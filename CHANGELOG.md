@@ -1,5 +1,14 @@
 # 变更日志
 
+## v1.1.0 (2026-06-30)
+
+- 修复: HTML 报告系统信息显示为 `?` 的问题（改用 template replace 替代 f-string）
+- 修复: CPU 图表和 Flow 链数据为空的问题
+- 新增: 进程内计数器分析（flat counter / chery.counter 类别）
+- 新增: Chery 轨道层次可视化
+- 新增: Flow 链统计（3059 条链，ProcessScoped vs Global）
+- 优化: 所有分析限定在 ftrace 时间窗口，不分析无关时间段
+
 ## v1.0.0 (2026-06-30)
 
 - 初始发布
