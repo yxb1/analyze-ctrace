@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(/usr/local/bin/trace_processor_shell *)",
+      "Bash(python3 */ctrace_analyzer.py *)",
+      "Read(//home/chery/Downloads/**)"
+    ]
+  }
+}
