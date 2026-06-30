@@ -967,6 +967,7 @@ def generate_html_report(report: dict, output_path: str):
     C_INST = _h(cprocs.get("instrumented_count"), "?")
     PERF_SAMPLES = _h(perf.get("total_samples"), "?")
     PERF_SYMS = _h(perf.get("resolved_symbols"), "?")
+    PERF_CALLSITES = _h(perf.get("callsites"), "?")
     FLOW_TOTAL = _h(cf.get("total_events"), "?")
     FLOW_CROSS = _h(cf.get("cross_process_connections"), "?")
 
@@ -1001,6 +1002,10 @@ def generate_html_report(report: dict, output_path: str):
     STATE_DATA = json.dumps([safe_int(r.get("cpu_ms")) for r in cpu.get("state_breakdown", [])])
 
     # ── C-* Top CPU ──
+    C_CPU_DATA = json.dumps([safe_int(p.get("cpu_ms")) for p in cpu.get("top_c_processes", [])])
+    C_CPU_LABELS = json.dumps([_h(p.get("pn")) for p in cpu.get("top_c_processes", [])])
+    C_CPU_SLICES = json.dumps([safe_int(p.get("avg_slice_ns")) // 1000 if p.get("avg_slice_ns") else 0 for p in cpu.get("top_c_processes", [])])
+
     C_CPU_ROWS = ""
     for i, p in enumerate(cpu.get("top_c_processes", []), 1):
         avg_slice_us = safe_int(p.get("avg_slice_ns")) // 1000 if p.get("avg_slice_ns") else 0
@@ -1033,9 +1038,25 @@ def generate_html_report(report: dict, output_path: str):
             f"<td>{_h(gct.get('max_val'),'-')}</td>"
             f"<td>{_h(gct.get('avg_val'),'-')}</td></tr>\n"
         )
-    # ── chery.slice 按进程分布 ──
+    # ── 调度延迟 Chart 数据 ──
+    LAT_NAMES = json.dumps([_h(r.get("tname")) for r in lat[:15]])
+    LAT_MAX = json.dumps([safe_int(r.get("max_wait_us")) for r in lat[:15]])
+    LAT_AVG = json.dumps([safe_int(r.get("avg_wait_us")) for r in lat[:15]])
+
+    # ── chery.slice 按进程 Chart 数据 ──
+    slices_by_proc = cs.get("slices_by_proc", [])
+    # 按进程分组
+    slice_proc_map = {}
+    for sp in slices_by_proc:
+        pn = sp.get("pname", "?")
+        slice_proc_map.setdefault(pn, []).append(sp)
+    SLICE_CHART_DATA = json.dumps({
+        p: [{"name": s.get("name"), "avg_us": safe_int(s.get("avg_us")), "max_us": safe_int(s.get("max_us")), "cnt": safe_int(s.get("cnt"))} for s in ss]
+        for p, ss in slice_proc_map.items()
+    })
+
     SLICE_BY_PROC = ""
-    for sp in cs.get("slices_by_proc", []):
+    for sp in slices_by_proc:
         SLICE_BY_PROC += (
             f"<tr><td>{_h(sp.get('pname'))}</td>"
             f"<td>{_h(sp.get('name'))}</td>"
@@ -1044,7 +1065,7 @@ def generate_html_report(report: dict, output_path: str):
             f"<td>{_h(sp.get('max_us'),'0')}</td></tr>\n"
         )
 
-    # ── Flow 链图示（按 trace_id 分组，生成点线图） ──
+    # ── Flow 链图示（仅展示不同模式，去重） ──
     flow_details = cf.get("flow_node_detail", [])
     # 按 trace_id 分组
     chains_map = {}
@@ -1052,70 +1073,71 @@ def generate_html_report(report: dict, output_path: str):
         tid = str(fd.get("trace_id", "?"))
         chains_map.setdefault(tid, []).append(fd)
 
+    # 提取不同模式（按步骤数+事件名序列去重）
+    seen_patterns = {}
+    for tid, steps in chains_map.items():
+        pattern = tuple((s.get("out_name",""), s.get("in_name","")) for s in steps)
+        if pattern not in seen_patterns:
+            seen_patterns[pattern] = steps
+
     # 进程颜色映射
     proc_colors = {}
-    color_palette = ["#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#8b5cf6",
-                     "#ec4899", "#06b6d4", "#84cc16", "#f97316", "#6366f1"]
+    color_palette = ["#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#8b5cf6"]
     proc_idx = 0
     legend_items = ""
 
-    chain_bodies = ""
-    shown_chains = 0
-    for tid, steps in sorted(chains_map.items(), key=lambda x: safe_float(x[1][0].get("out_ts", 0)))[:10]:
-        shown_chains += 1
+    FLOW_CHAIN_DIAGRAM = ""
+    for pattern, steps in sorted(seen_patterns.items(), key=lambda x: len(x[0])):
         # Build a horizontal flow visualization
-        chain_html = f'<div style="margin-bottom:24px;padding:16px;background:#f8fafc;border-radius:8px;">'
-        chain_html += f'<div style="font-size:13px;color:#64748b;margin-bottom:8px;">Chain: {tid[:16]}... ({len(steps)} steps)</div>'
+        chain_html = '<div style="margin-bottom:20px;padding:16px;background:#f8fafc;border-radius:8px;">'
+        chain_html += f'<div style="font-size:13px;color:#64748b;margin-bottom:8px;">Flow 模式 ({len(steps)} 步)</div>'
 
         # Dot-line diagram
-        chain_html += '<div style="display:flex;align-items:center;gap:0;overflow-x:auto;padding:12px 0;">'
+        chain_html += '<div style="display:flex;align-items:center;gap:0;overflow-x:auto;padding:8px 0;">'
         for i, step in enumerate(steps):
             out_proc = step.get("out_proc", "?")
             in_proc = step.get("in_proc", "?")
-            if out_proc not in proc_colors:
-                proc_colors[out_proc] = color_palette[proc_idx % len(color_palette)]
-                proc_idx += 1
-                legend_items += f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{proc_colors[out_proc]};margin:0 4px 0 12px;"></span>{out_proc}'
-            if in_proc not in proc_colors:
-                proc_colors[in_proc] = color_palette[proc_idx % len(color_palette)]
-                proc_idx += 1
-                legend_items += f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{proc_colors[in_proc]};margin:0 4px 0 12px;"></span>{in_proc}'
+            for p in (out_proc, in_proc):
+                if p not in proc_colors:
+                    proc_colors[p] = color_palette[proc_idx % len(color_palette)]
+                    proc_idx += 1
+                    legend_items += f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{proc_colors[p]};margin:0 4px 0 12px;"></span>{p}'
 
             dot_color = proc_colors.get(out_proc, "#94a3b8")
-            latency = _h(step.get("latency_us"), "0")
+            lat = _h(step.get("latency_us"), "0")
+            out_dur = _h(step.get("out_dur_us"), "0")
+            in_dur = _h(step.get("in_dur_us"), "0")
 
             chain_html += f'''
-            <div style="display:flex;flex-direction:column;align-items:center;min-width:60px;position:relative;">
-                <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;white-space:nowrap;">{latency}μs</div>
-                <div style="width:14px;height:14px;border-radius:50%;background:{dot_color};border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.2);"></div>
-                <div style="font-size:9px;color:#475569;margin-top:4px;text-align:center;max-width:80px;word-break:break-all;line-height:1.2;">{_h(step.get("out_name"))[:20]}</div>
+            <div style="display:flex;flex-direction:column;align-items:center;min-width:70px;position:relative;">
+                <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">{lat}μs</div>
+                <div style="width:14px;height:14px;border-radius:50%;background:{dot_color};border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.2);" title="{_h(step.get("out_name"))}"></div>
+                <div style="font-size:9px;color:#475569;margin-top:4px;text-align:center;max-width:80px;word-break:break-all;line-height:1.2;">{_h(step.get("out_name"))[:18]}</div>
             </div>'''
             if i < len(steps) - 1:
-                chain_html += '<div style="width:20px;height:2px;background:#cbd5e1;margin:20px 0 0 0;flex-shrink:0;"></div>'
+                chain_html += '<div style="width:24px;height:2px;background:#cbd5e1;margin:20px 0 0 0;flex-shrink:0;"></div>'
         chain_html += '</div>'
 
-        # Step details table (compact)
-        chain_html += '<table style="font-size:11px;margin-top:8px;"><thead><tr><th>#</th><th>源→目标</th><th>延迟(μs)</th></tr></thead><tbody>'
+        # Step details table
+        chain_html += '<table style="font-size:11px;margin-top:8px;"><thead><tr><th>#</th><th>源事件</th><th>→ 目标事件</th><th>源耗时(μs)</th><th>目标耗时(μs)</th><th>延迟(μs)</th></tr></thead><tbody>'
         for i, step in enumerate(steps, 1):
-            chain_html += f'<tr><td>{i}</td><td>{_h(step.get("out_name"))} → {_h(step.get("in_name"))}</td><td>{_h(step.get("latency_us"),"0")}</td></tr>'
+            chain_html += f'<tr><td>{i}</td><td>{_h(step.get("out_name"))}</td><td>{_h(step.get("in_name"))}</td><td>{_h(step.get("out_dur_us"),"0")}</td><td>{_h(step.get("in_dur_us"),"0")}</td><td>{_h(step.get("latency_us"),"0")}</td></tr>'
         chain_html += '</tbody></table></div>'
-        chain_bodies += chain_html
+        FLOW_CHAIN_DIAGRAM += chain_html
 
-        if shown_chains >= 10:
-            break
-
-    if not chains_map:
+    if not seen_patterns:
         FLOW_CHAIN_DIAGRAM = '<p style="color:#94a3b8;">当前 trace 中无 Flow 连接数据</p>'
     else:
-        FLOW_CHAIN_DIAGRAM = f'<div style="margin-bottom:8px;">{legend_items}</div>' + chain_bodies
-        if len(chains_map) > 10:
-            FLOW_CHAIN_DIAGRAM += f'<p style="color:#94a3b8;font-size:13px;">仅显示前 10 条链，共 {len(chains_map)} 条</p>'
+        FLOW_CHAIN_DIAGRAM = f'<div style="margin-bottom:8px;">{legend_items}</div>' + FLOW_CHAIN_DIAGRAM
 
     GLOBAL_COUNTER_NOTE = (
         f"发现 {_h(cc.get('global_counter_count'),'0')} 个全局计数器轨道"
         if cc.get("global_counter_count")
         else "当前 trace 中未捕获到全局计数器数值（snapshot 模式）"
     )
+
+    # ── Flat Counters Chart 数据 ──
+    FC_DATA = json.dumps([{"name": _h(pct.get("counter_name")), "samples": safe_int(pct.get("samples")), "avg": safe_float(pct.get("avg_val")), "max": safe_float(pct.get("max_val"))} for pct in cc.get("flat_counters", [])])
 
     # ── Per-Process Counter Tracks ──
     PCOUNTER_ROWS = ""
@@ -1241,21 +1263,26 @@ tr:hover { background:#f8fafc; }
 </div>
 
 <div class="section">
-  <h2>C-* 进程 CPU 排名</h2>
+  <h2>C-* 进程 CPU 排名（单击隔离）</h2>
+  <div style="height:300px;"><canvas id="cpuRankChart"></canvas></div>
+  <details style="margin-top:8px;"><summary style="cursor:pointer;font-size:13px;color:#64748b;">查看数据表</summary>
   <table><thead><tr><th>#</th><th>进程名</th><th>CPU(ms)</th><th>调度次数</th><th>平均时间片</th></tr></thead>
-  <tbody>{C_CPU_ROWS}</tbody></table>
+  <tbody>{C_CPU_ROWS}</tbody></table></details>
 </div>
 
 <div class="section">
-  <h2>chery.slice 耗时统计（按进程）</h2>
+  <h2>chery.slice 耗时（单击隔离）</h2>
+  <div style="height:250px;"><canvas id="sliceChart"></canvas></div>
   <table><thead><tr><th>进程</th><th>事件名</th><th>次数</th><th>平均(μs)</th><th>最大(μs)</th></tr></thead>
   <tbody>{SLICE_BY_PROC}</tbody></table>
 </div>
 
 <div class="section">
-  <h2>调度延迟 - C-* 线程</h2>
+  <h2>调度延迟 - C-* 线程（单击隔离）</h2>
+  <div style="height:280px;"><canvas id="latChart"></canvas></div>
+  <details style="margin-top:8px;"><summary style="cursor:pointer;font-size:13px;color:#64748b;">查看数据表</summary>
   <table><thead><tr><th>线程</th><th>进程</th><th>最大等待</th><th>平均等待</th><th>次数</th></tr></thead>
-  <tbody>{LAT_ROWS}</tbody></table>
+  <tbody>{LAT_ROWS}</tbody></table></details>
 </div>
 
 <div class="section">
@@ -1274,9 +1301,11 @@ tr:hover { background:#f8fafc; }
 </div>
 
 <div class="section">
-  <h2>进程内计数器 (chery.counter)</h2>
+  <h2>进程内计数器 (chery.counter, 单击隔离)</h2>
+  <div style="height:250px;"><canvas id="fcChart"></canvas></div>
+  <details style="margin-top:8px;"><summary style="cursor:pointer;font-size:13px;color:#64748b;">查看数据表</summary>
   <table><thead><tr><th>进程</th><th>计数器名</th><th>采样数</th><th>平均值</th><th>最大值</th></tr></thead>
-  <tbody>{PCOUNTER_ROWS}</tbody></table>
+  <tbody>{PCOUNTER_ROWS}</tbody></table></details>
   <p style="margin-top:8px;color:#94a3b8;font-size:13px;">{FLAT_COUNTER_NOTE}</p>
 </div>
 
@@ -1287,7 +1316,7 @@ tr:hover { background:#f8fafc; }
       <table><thead><tr><th>指标</th><th>值</th></tr></thead>
       <tbody>
         <tr><td>总采样数</td><td>{PERF_SAMPLES}</td></tr>
-        <tr><td>调用栈数</td><td>{_h(perf.get('callsites','?'))}</td></tr>
+        <tr><td>调用栈数</td><td>{PERF_CALLSITES}</td></tr>
         <tr><td>已解析符号</td><td>{PERF_SYMS}</td></tr>
         <tr><td>tracebox CPU(ms)</td><td>{TRACEBOX_TOTAL}</td></tr>
       </tbody></table>
@@ -1310,25 +1339,101 @@ tr:hover { background:#f8fafc; }
 
 </div>
 <script>
-new Chart(document.getElementById("cpuChart"), {
-  type: "bar", data: {
-    labels: {CPU_LABELS},
-    datasets: [
-      {label: "Busy (ms)", data: {BUSY_DATA}, backgroundColor: "#3b82f6", barPercentage: .8},
-      {label: "Idle (ms)", data: {IDLE_DATA}, backgroundColor: "#e2e8f0", barPercentage: .8}
-    ]
-  },
-  options: {responsive: true, maintainAspectRatio: false, scales: {x: {grid: {display: false}}, y: {beginAtZero: true, title: {display: true, text: "ms/秒"}}}}
+new Chart(document.getElementById("cpuChart"), {type:"bar", data:{
+labels:{CPU_LABELS},
+datasets:[
+{label:"Busy (ms)", data:{BUSY_DATA}, backgroundColor:"#3b82f6", barPercentage:.8},
+{label:"Idle (ms)", data:{IDLE_DATA}, backgroundColor:"#e2e8f0", barPercentage:.8}
+]},
+options:{responsive:true, maintainAspectRatio:false, scales:{x:{grid:{display:false}}, y:{beginAtZero:true, title:{display:true, text:"ms/秒"}}}}
 });
 
-new Chart(document.getElementById("stateChart"), {
-  type: "doughnut", data: {
-    labels: {STATE_LABELS},
-    datasets: [{data: {STATE_DATA}, backgroundColor: ["#3b82f6","#f59e0b","#ef4444","#10b981","#8b5cf6"], borderWidth: 0}]
-  },
-  options: {responsive: true, maintainAspectRatio: false, plugins: {legend: {position: "bottom"}}}
-});
+new Chart(document.getElementById("stateChart"), {type:"doughnut", data:{
+labels:{STATE_LABELS},
+datasets:[{data:{STATE_DATA}, backgroundColor:["#3b82f6","#f59e0b","#ef4444","#10b981","#8b5cf6"], borderWidth:0}]
+}, options:{responsive:true, maintainAspectRatio:false, plugins:{legend:{position:"bottom"}}}});
 
+// C-* CPU 交互式曲线 (单击隔离)
+(function(){
+var ctx = document.getElementById("cpuRankChart").getContext("2d");
+var labels = {C_CPU_LABELS};
+var cpuData = {C_CPU_DATA};
+var sliceData = {C_CPU_SLICES};
+new Chart(ctx, {type:"line", data:{
+labels: labels,
+datasets: [{
+label:"CPU (ms)", data:cpuData, borderColor:"#3b82f6", backgroundColor:"rgba(59,130,246,0.1)",
+fill:true, tension:0.3, pointRadius:4, pointHoverRadius:6
+},{
+label:"时间片(us)", data:sliceData, borderColor:"#f59e0b", backgroundColor:"rgba(245,158,11,0.1)",
+fill:true, tension:0.3, pointRadius:3, pointHoverRadius:5, yAxisID:"y1"
+}]
+},
+options:{
+responsive:true, maintainAspectRatio:false,
+onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var ds=el[0].datasetIndex;var i=el[0]._index;var meta=this.getDatasetMeta(ds);meta.data[i].hidden=!meta.data[i].hidden;this.update();}},
+scales:{y:{beginAtZero:true,position:"left",title:{display:true,text:"CPU(ms)"}},y1:{beginAtZero:true,position:"right",grid:{drawOnChartArea:false},title:{display:true,text:"时间片(us)"}}}
+}
+});
+})();
+
+// chery.slice 耗时 (单击隔离)
+(function(){
+var sliceData = {SLICE_CHART_DATA};
+var colors = ["#3b82f6","#ef4444","#10b981","#f59e0b","#8b5cf6"];
+var procIdx = 0;
+var datasets = [];
+for(var proc in sliceData) {
+var items = sliceData[proc];
+var c = colors[procIdx % colors.length];
+datasets.push({label: proc, data: items.map(function(s){return s.avg_us}),
+borderColor:c, backgroundColor:c+"22", fill:true, tension:0.3,
+pointRadius:3, pointHoverRadius:5});
+procIdx++; if(procIdx>3) break;
+}
+var firstProc = Object.values(sliceData)[0];
+if (firstProc && datasets.length > 0) {
+new Chart(document.getElementById("sliceChart"), {type:"line", data:{
+labels: firstProc.map(function(s){return s.name}),
+datasets: datasets
+},
+options:{responsive:true, maintainAspectRatio:false,
+onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var ds=el[0].datasetIndex;var meta=this.getDatasetMeta(ds);meta.data[el[0]._index].hidden=!meta.data[el[0]._index].hidden;this.update();}},
+scales:{y:{beginAtZero:true,title:{display:true,text:"耗时(us)"}}}
+}});
+}
+})();
+
+// 调度延迟 (单击隔离)
+(function(){
+new Chart(document.getElementById("latChart"), {type:"bar", data:{
+labels:{LAT_NAMES},
+datasets:[
+{label:"最大等待(us)", data:{LAT_MAX}, backgroundColor:"#ef4444", barPercentage:.6},
+{label:"平均等待(us)", data:{LAT_AVG}, backgroundColor:"#f59e0b", barPercentage:.6}
+]},
+options:{responsive:true, maintainAspectRatio:false,
+onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var ds=el[0].datasetIndex;var i=el[0]._index;var meta=this.getDatasetMeta(ds);meta.data[i].hidden=!meta.data[i].hidden;this.update();}},
+scales:{y:{beginAtZero:true,title:{display:true,text:"延迟(us)"}},x:{grid:{display:false}}}
+}});
+})();
+
+// 进程内计数器 (单击隔离)
+(function(){
+var fcData = {FC_DATA};
+if(fcData.length > 0) {
+new Chart(document.getElementById("fcChart"), {type:"bar", data:{
+labels: fcData.map(function(d){return d.name}),
+datasets: [
+{label:"平均值", data: fcData.map(function(d){return d.avg}), backgroundColor:"#3b82f6", barPercentage:.6},
+{label:"最大值", data: fcData.map(function(d){return d.max}), backgroundColor:"#f59e0b", barPercentage:.6}
+]},
+options:{responsive:true, maintainAspectRatio:false,
+onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var i=el[0]._index;var ds=el[0].datasetIndex;var meta=this.getDatasetMeta(ds);meta.data[i].hidden=!meta.data[i].hidden;this.update();}},
+scales:{y:{beginAtZero:true,title:{display:true,text:"值"}}}
+}});
+}
+})();
 </script>
 </body>
 </html>"""
@@ -1341,16 +1446,18 @@ new Chart(document.getElementById("stateChart"), {
         FTRACE_START=FTRACE_START, FTRACE_END=FTRACE_END,
         BADGE_CLS=BADGE_CLS, BADGE_TXT=BADGE_TXT, CPU_AVG=CPU_AVG,
         C_TOTAL=C_TOTAL, C_INST=C_INST,
-        PERF_SAMPLES=PERF_SAMPLES, PERF_SYMS=PERF_SYMS,
+        PERF_SAMPLES=PERF_SAMPLES, PERF_SYMS=PERF_SYMS, PERF_CALLSITES=PERF_CALLSITES,
         FLOW_TOTAL=FLOW_TOTAL, FLOW_CROSS=FLOW_CROSS,
         issue_items=issue_items, ok_items=ok_items,
         CPU_LABELS=CPU_LABELS, BUSY_DATA=BUSY_DATA, IDLE_DATA=IDLE_DATA,
         STATE_LABELS=STATE_LABELS, STATE_DATA=STATE_DATA,
-        C_CPU_ROWS=C_CPU_ROWS, SLICE_BY_PROC=SLICE_BY_PROC,
+        C_CPU_ROWS=C_CPU_ROWS, C_CPU_DATA=C_CPU_DATA, C_CPU_LABELS=C_CPU_LABELS, C_CPU_SLICES=C_CPU_SLICES,
+        SLICE_BY_PROC=SLICE_BY_PROC, SLICE_CHART_DATA=SLICE_CHART_DATA,
+        LAT_ROWS=LAT_ROWS, LAT_NAMES=LAT_NAMES, LAT_MAX=LAT_MAX, LAT_AVG=LAT_AVG,
+        PCOUNTER_ROWS=PCOUNTER_ROWS, FC_DATA=FC_DATA, CTR_ROWS=CTR_ROWS,
         FLOW_CHAIN_DIAGRAM=FLOW_CHAIN_DIAGRAM,
         FLOW_CHAINS_COUNT=FLOW_CHAINS_COUNT,
         FLOW_PS_COUNT=FLOW_PS_COUNT, FLOW_GLOBAL_COUNT=FLOW_GLOBAL_COUNT,
-        LAT_ROWS=LAT_ROWS, CTR_ROWS=CTR_ROWS, PCOUNTER_ROWS=PCOUNTER_ROWS,
         GLOBAL_COUNTER_NOTE=GLOBAL_COUNTER_NOTE,
         FLAT_COUNTER_NOTE=FLAT_COUNTER_NOTE,
         TRACEBOX_ROWS=TRACEBOX_ROWS, TRACEBOX_TOTAL=TRACEBOX_TOTAL,
