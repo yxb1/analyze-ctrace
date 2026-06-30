@@ -319,10 +319,24 @@ class CtraceAnalyzer:
             ORDER BY slice.dur DESC
         """)
 
+        # 按进程+slice名分组统计
+        slices_by_proc = run_query(self.trace, """
+            SELECT process.name AS pname, slice.name,
+                   CAST(COUNT(*) AS INTEGER) AS cnt,
+                   CAST(AVG(slice.dur)/1000 AS INTEGER) AS avg_us,
+                   CAST(MAX(slice.dur)/1000 AS INTEGER) AS max_us
+            FROM slice JOIN thread_track ON slice.track_id = thread_track.id
+            JOIN thread USING(utid) JOIN process USING(upid)
+            WHERE slice.category='chery.slice' AND slice.dur>0
+            GROUP BY process.name, slice.name
+            ORDER BY process.name, avg_us DESC
+        """)
+
         self.report["chery_slices"] = {
             "categories": categories,
             "slices": slices,
             "long_slices_ms": long_slices,
+            "slices_by_proc": slices_by_proc,
         }
 
     # ── Phase 5: Chery 全局计数器轨道分析 ─────────────────────────────────
@@ -335,13 +349,17 @@ class CtraceAnalyzer:
           Chery (NamedTrack::Global)
            ├── c-lite_platform (subtrack)
            ├── c-performance (subtrack)
+           │   ├── CPU_0 (counter, from ParseMpstat)
+           │   ├── cpu.{comm} (counter, from ParseOncputime)
+           │   └── mem.{comm} (counter, from ParseMemstat)
            ├── c-node_state_module (subtrack)
-           │   └── counter_name (CounterTrack, parent=subtrack)
+           │   └── sinfo.size (counter)
            └── ... (40+ 预定义 subtrack)
 
-        注意：counter 数据是否存在于 trace 中取决于采集时刻 ring buffer 内容。
+        注意：Perfetto 中全局计数器轨道的 parent 关系通过 track 表层次存储，
+        counter_track 表中 parent_id 可能为 NULL，需要通过其他方式关联。
         """
-        # Step 1: 发现 Chery 轨道层次
+        # Step 1: 发现 Chery 轨道层次（track 表）
         hierarchy = run_query(self.trace, """
             SELECT id, name, parent_id FROM track
             WHERE name = 'Chery' OR parent_id IN (
@@ -350,101 +368,59 @@ class CtraceAnalyzer:
             ORDER BY id
         """)
 
-        # Step 2: 查找计数器轨道
-        # 方法 A: 通过 parent_id 关联查找（Chery 轨道下的子轨道）
-        chery_track_id = first_val(run_query(self.trace,
-            "SELECT id FROM track WHERE name='Chery'"), "id")
-        counter_tracks = []
-        if chery_track_id:
-            counter_tracks = run_query(self.trace, f"""
-                SELECT ct.id, ct.name AS track_name,
-                       CAST(ct.parent_id AS INTEGER) AS parent_id,
-                       t.name AS parent_name
-                FROM counter_track AS ct
-                LEFT JOIN track AS t ON ct.parent_id = t.id
-                WHERE ct.parent_id = {chery_track_id}
-                   OR ct.parent_id IN (
-                       SELECT id FROM track WHERE parent_id = {chery_track_id}
-                   )
-                ORDER BY ct.id
-            """)
-
-        # 方法 B: 通过名称模式匹配查找所有 c-* 相关的计数器轨道
-        if not counter_tracks:
-            counter_tracks = run_query(self.trace, """
-                SELECT ct.id, ct.name AS track_name,
-                       CAST(ct.parent_id AS INTEGER) AS parent_id
-                FROM counter_track AS ct
-                WHERE ct.name GLOB 'c-*' OR ct.name GLOB 'Chery*'
-                ORDER BY ct.id
-            """)
-
-        # Step 4: 查询每个计数器轨道的数值统计
-        counter_stats = []
-        for ct in counter_tracks:
-            track_id = ct.get("id")
-            if track_id is None:
-                continue
-            stats = run_query(self.trace, f"""
-                SELECT CAST(MIN(value) AS REAL) AS min_val,
-                       CAST(MAX(value) AS REAL) AS max_val,
-                       CAST(AVG(value) AS REAL) AS avg_val,
-                       CAST(COUNT(*) AS INTEGER) AS samples,
-                       CAST(MIN(ts/1e9) AS REAL) AS first_ts,
-                       CAST(MAX(ts/1e9) AS REAL) AS last_ts
-                FROM counter WHERE track_id = {track_id}
-            """)
-            if stats and stats[0].get("samples") and safe_int(stats[0]["samples"]) > 0:
-                counter_stats.append({
-                    "track_name": ct.get("track_name"),
-                    "parent": ct.get("parent_name"),
-                    "stats": stats[0],
-                })
-
-        # Step 5: 查看 track_event 中的 counter 数据（cherry.counter category）
-        track_event_counters = run_query(self.trace, """
-            SELECT DISTINCT t.name AS track_name
-            FROM slice JOIN track AS t ON slice.track_id = t.id
-            WHERE slice.category = 'chery.counter'
-            ORDER BY t.name
-        """)
-
-        # Step 6: 查询进程内平面计数器（TRACE_COUNTER + chery.counter 类别）
-        # 排除系统级计数器（meminfo、perf_cpu_counter 等）
-        flat_counters = run_query(self.trace, """
-            SELECT ct.name AS counter_name,
+        # Step 2: 查找全局计数器轨道（type='global_counter_track_event'）
+        # 这些是通过 CHERY_PERFETTO_COUNTER_UNDER_GLOBAL_STATIC/DYN 发出的计数器
+        global_counter_tracks = run_query(self.trace, """
+            SELECT ct.id, ct.name AS counter_name,
+                   ct.type AS counter_type,
                    CAST(MIN(c.value) AS REAL) AS min_val,
                    CAST(MAX(c.value) AS REAL) AS max_val,
                    CAST(AVG(c.value) AS REAL) AS avg_val,
                    CAST(COUNT(*) AS INTEGER) AS samples
             FROM counter AS c
             JOIN counter_track AS ct ON c.track_id = ct.id
-            WHERE ct.type NOT IN ('meminfo', 'perf_cpu_counter', 'oom_score_adj')
-            GROUP BY ct.name
+            WHERE ct.type = 'global_counter_track_event'
+            GROUP BY ct.id, ct.name, ct.type
+            HAVING samples > 0
+            ORDER BY ct.name
+        """)
+
+        # Step 3: 查找进程内计数器轨道（type='counter_track_event' 或 'process_counter_track_event'）
+        # 这些是通过 CHERY_PERFETTO_COUNTER（平面）发出的计数器
+        # 通过 __intrinsic_track.upid 关联到进程名
+        flat_counters = run_query(self.trace, """
+            SELECT ct.name AS counter_name,
+                   p.name AS process_name,
+                   CAST(MIN(c.value) AS REAL) AS min_val,
+                   CAST(MAX(c.value) AS REAL) AS max_val,
+                   CAST(AVG(c.value) AS REAL) AS avg_val,
+                   CAST(COUNT(*) AS INTEGER) AS samples
+            FROM counter AS c
+            JOIN counter_track AS ct ON c.track_id = ct.id
+            LEFT JOIN __intrinsic_track AS it ON c.track_id = it.id
+            LEFT JOIN process AS p ON it.upid = p.upid
+            WHERE ct.type IN ('counter_track_event', 'process_counter_track_event')
+            GROUP BY ct.name, p.name
             HAVING samples > 0
             ORDER BY samples DESC
-            LIMIT 30
+            LIMIT 20
         """)
-        # 单独捕获 chery.counter 类别的事件（来自 CHERY_PERFETTO_COUNTER 宏）
+
+        # Step 4: chery.counter 类别事件（来自 slice 表）
         chery_counter_events = run_query(self.trace, """
-            SELECT slice.name, COUNT(*) AS cnt,
-                   process.name AS pname
+            SELECT slice.name, COUNT(*) AS cnt, process.name AS pname
             FROM slice JOIN thread_track ON slice.track_id = thread_track.id
             JOIN thread USING(utid) JOIN process USING(upid)
             WHERE slice.category = 'chery.counter'
-            GROUP BY slice.name, process.name
-            ORDER BY cnt DESC
+            GROUP BY slice.name, process.name ORDER BY cnt DESC
         """)
 
         # 汇总报告
         self.report["chery_counters"] = {
             "track_hierarchy_found": bool(hierarchy),
             "hierarchy": hierarchy,
-            "counter_tracks_found": len(counter_tracks),
-            "counter_tracks": counter_tracks,
-            "counter_data_found": len(counter_stats),
-            "counter_data": counter_stats,
-            "track_event_counters": [r.get("track_name") for r in track_event_counters if r.get("track_name")],
+            "global_counter_tracks": global_counter_tracks,
+            "global_counter_count": len(global_counter_tracks),
             "flat_counters": flat_counters,
             "flat_counters_count": len(flat_counters),
             "chery_counter_events": chery_counter_events,
@@ -514,6 +490,32 @@ class CtraceAnalyzer:
             ORDER BY step_count DESC
         """)
 
+        # Step 6: Flow 节点详情（每个 flow step 的精确延迟和事件耗时）
+        flow_node_detail = run_query(self.trace, """
+            SELECT f.trace_id,
+                   out_slice.name AS out_name,
+                   in_slice.name AS in_name,
+                   out_proc.name AS out_proc,
+                   in_proc.name AS in_proc,
+                   out_slice.ts/1e9 AS out_ts,
+                   in_slice.ts/1e9 AS in_ts,
+                   out_slice.dur/1000 AS out_dur_us,
+                   in_slice.dur/1000 AS in_dur_us,
+                   (in_slice.ts - out_slice.ts)/1000 AS latency_us
+            FROM __intrinsic_flow AS f
+            JOIN slice AS out_slice ON f.slice_out = out_slice.id
+            JOIN slice AS in_slice ON f.slice_in = in_slice.id
+            LEFT JOIN thread_track AS out_tt ON out_slice.track_id = out_tt.id
+            LEFT JOIN thread AS out_thr ON out_tt.utid = out_thr.utid
+            LEFT JOIN process AS out_proc ON out_thr.upid = out_proc.upid
+            LEFT JOIN thread_track AS in_tt ON in_slice.track_id = in_tt.id
+            LEFT JOIN thread AS in_thr ON in_tt.utid = in_thr.utid
+            LEFT JOIN process AS in_proc ON in_thr.upid = in_proc.upid
+            WHERE in_slice.category = 'chery.flow'
+            ORDER BY in_slice.ts
+            LIMIT 100
+        """)
+
         self.report["chery_flows"] = {
             "total_events": total_flow_events,
             "event_types": flows,
@@ -524,6 +526,7 @@ class CtraceAnalyzer:
             "cross_process_details": cross_proc[:20] if cross_proc else [],
             "all_connections_sample": connections[:30],
             "chains": chains,
+            "flow_node_detail": flow_node_detail,
         }
 
     # ── Phase 7: 调度延迟 ──────────────────────────────────────────────────
@@ -572,81 +575,298 @@ class CtraceAnalyzer:
             "samples_by_process": perf_by_proc,
         }
 
-    # ── Phase 9: 综合诊断 ──────────────────────────────────────────────────
+    # ── Phase 9: 全面诊断（按 Linux 性能分析专家维度） ─────────────────────
 
     def generate_summary(self):
+        """
+        专业级 Linux 性能诊断。
+
+        覆盖维度：
+        A. 系统健康度 — 内核、CPU、内存、I/O、中断
+        B. 实时性分析 — 调度延迟、优先级、抢占
+        C. 进程级分析 — C-* CPU、耗时长尾、上下文切换
+        D. Trace 配置评估 — 采样配置、buffer、snapshot、符号
+        E. Chery 生态评估 — 宏覆盖、计数器、Flow
+        F. 优化建议 — 按优先级排列的行动项
+        """
         issues = []
         ok_items = []
+        recommendations = []
 
-        # CPU
-        avg_util = self.report["cpu"].get("avg_busy_pct", 0)
-        if avg_util > 80:
-            issues.append({"severity": "high", "item": f"CPU 利用率偏高（{avg_util}%）"})
-        elif avg_util > 50:
-            issues.append({"severity": "medium", "item": f"CPU 利用率中等（{avg_util}%）"})
-        else:
-            ok_items.append(f"✅ CPU 利用率正常（{avg_util}%）")
-
-        # C-* 宏覆盖
-        inst = self.report["c_processes"].get("instrumented_count", 0)
-        total_c = self.report["c_processes"].get("total", 0)
-        if inst == 0 and total_c > 0:
-            issues.append({"severity": "high", "item": "所有 C-* 进程均未使用 CHERY_PERFETTO_* 宏"})
-        elif inst < total_c:
-            issues.append({"severity": "medium", "item": f"仅 {inst}/{total_c} 个 C-* 进程使用了 chery_perfetto 宏"})
-        else:
-            ok_items.append(f"✅ 全部 {total_c} 个 C-* 进程已集成 chery_perfetto 宏")
-
-        # 计数器数据
-        counter_data = self.report["chery_counters"].get("counter_data_found", 0)
-        counter_tracks = self.report["chery_counters"].get("counter_tracks_found", 0)
-        if counter_tracks > 0 and counter_data == 0:
-            issues.append({"severity": "info", "item": f"发现 {counter_tracks} 个计数器轨道但 snapshot 未捕获到数值"})
-        elif counter_data > 0:
-            ok_items.append(f"✅ 捕获到 {counter_data} 个计数器轨道的 {counter_data} 个数值")
-
-        # Flow 跨进程
-        cross_cnt = self.report["chery_flows"].get("cross_process_connections", 0)
-        if cross_cnt > 0:
-            ok_items.append(f"✅ 发现 {cross_cnt} 条跨进程 Flow 连接")
-        else:
-            issues.append({"severity": "info", "item": "未发现跨进程 Flow 连接（可能未使用 GLOBAL flow 宏）"})
-
-        # 调度延迟
+        s = self.report["system"]
+        cpu = self.report["cpu"]
+        perf = self.report["perf"]
+        cprocs = self.report["c_processes"]
+        cherry = self.report.get("chery_slices", {})
+        cc = self.report.get("chery_counters", {})
+        cf = self.report.get("chery_flows", {})
         latency = self.report.get("sched_latency", [])
-        max_wait = max((safe_int(r.get("max_wait_us")) for r in latency), default=0)
-        if max_wait > 5000:
-            issues.append({"severity": "high", "item": f"最大调度延迟 {max_wait}μs，影响 RT 实时性"})
-        elif max_wait > 1000:
-            issues.append({"severity": "medium", "item": f"最大调度延迟 {max_wait}μs 需关注"})
+
+        # ════════════════════════════════════════════════════════════════════
+        # A. 系统健康度
+        # ════════════════════════════════════════════════════════════════════
+
+        # A1. 内核版本 — RT 合规性
+        kernel_ver = s.get("kernel", "")
+        is_rt = "rt" in kernel_ver.lower() or "PREEMPT_RT" in kernel_ver
+        if is_rt:
+            ok_items.append(f"✅ 内核 {kernel_ver} 为 PREEMPT_RT 实时内核，配置合规")
         else:
-            ok_items.append(f"✅ 最大调度延迟 {max_wait}μs，RT 正常")
+            issues.append({"severity": "high", "category": "内核配置",
+                           "item": f"非 RT 内核（{kernel_ver}），无法保证实时性"})
 
-        # Perf
-        ts = self.report["perf"].get("total_samples", 0)
-        rs = self.report["perf"].get("resolved_symbols", 0)
-        if ts > 0 and rs == 0:
-            issues.append({"severity": "medium", "item": f"Perf 采样 {ts} 次但符号未解析"})
+        # A2. CPU 利用率 — 分级评估
+        per_sec = cpu.get("per_second", [])
+        avg_util = cpu.get("avg_busy_pct", 0)
+        max_util = cpu.get("max_busy_pct", 0)
+        cpu_cnt = s.get("cpu_count", 1)
 
-        # tracebox
-        tbox = self.report["perf"].get("tracebox_cpu", [])
-        tbox_total = sum(safe_int(r.get("cpu_ms")) for r in tbox)
-        if tbox_total > 500:
-            issues.append({"severity": "medium", "item": f"tracebox 自身 CPU {tbox_total}ms（含 DWARF 展开开销）"})
+        if avg_util > 80:
+            issues.append({"severity": "high", "category": "CPU 过载",
+                           "item": f"平均 CPU 利用率 {avg_util}% — 系统持续过载，实时任务面临调度延迟",
+                           "advice": "检查热点进程、考虑任务迁移或扩容"})
+        elif avg_util > 50:
+            issues.append({"severity": "medium", "category": "CPU 中载",
+                           "item": f"平均 CPU 利用率 {avg_util}%（峰值 {max_util}%），负载中等"})
+        else:
+            ok_items.append(f"✅ CPU 利用率正常（平均 {avg_util}%，峰值 {max_util}%，{cpu_cnt} 核）")
 
-        # chery.slice 长尾
-        slices = self.report.get("chery_slices", {}).get("slices", [])
+        # A3. CPU 突发分析 — 峰值描述
+        if max_util - avg_util > 20:
+            issues.append({"severity": "info", "category": "CPU 波动",
+                           "item": f"CPU 利用率波动较大（{avg_util}%→{max_util}%），存在突发负载"})
+
+        # A4. 上下文切换率
+        sched_cnt_total = sum(safe_int(r.get("sched_cnt", 0))
+                            for r in cpu.get("top_c_processes", []))
+        ftrace_win = self.report.get("ftrace_window", {})
+        ftrace_dur = safe_float(ftrace_win.get("duration_s", 1))
+        ctx_switch_rate = int(sched_cnt_total / ftrace_dur) if ftrace_dur > 0 else 0
+        # 评估：每核每秒上下文切换数
+        ctx_per_core = ctx_switch_rate // cpu_cnt if cpu_cnt else ctx_switch_rate
+        if ctx_per_core > 10000:
+            issues.append({"severity": "medium", "category": "上下文切换",
+                           "item": f"上下文切换率 {ctx_switch_rate:,}/s（{ctx_per_core:,}/核·秒），偏高",
+                           "advice": "检查是否大量短生命周期线程或忙等待"})
+        elif ctx_per_core > 5000:
+            issues.append({"severity": "info", "category": "上下文切换",
+                           "item": f"上下文切换率 {ctx_switch_rate:,}/s（{ctx_per_core:,}/核·秒），中等"})
+        else:
+            ok_items.append(f"✅ 上下文切换率 {ctx_switch_rate:,}/s（{ctx_per_core:,}/核·秒），正常")
+
+        # A5. I/O 等待分析
+        state_brk = cpu.get("state_breakdown", [])
+        io_wait_ms = sum(safe_int(r.get("cpu_ms")) for r in state_brk if r.get("state") == "D")
+        io_wait_pct = round(io_wait_ms / (cpu_cnt * 1000 * safe_float(ftrace_win.get("duration_s", 1))) * 100, 1) if cpu_cnt and ftrace_dur else 0
+        if io_wait_pct > 5:
+            issues.append({"severity": "medium", "category": "I/O 等待",
+                           "item": f"I/O 等待（D状态）占 {io_wait_pct}%，存在 I/O 阻塞",
+                           "advice": "检查存储性能、文件系统、页面交换"})
+        elif io_wait_pct > 1:
+            issues.append({"severity": "info", "category": "I/O 等待",
+                           "item": f"I/O 等待（D状态）占 {io_wait_pct}%，可优化"})
+
+        # ════════════════════════════════════════════════════════════════════
+        # B. 实时性分析
+        # ════════════════════════════════════════════════════════════════════
+
+        # B1. 调度延迟分级
+        max_wait = max((safe_int(r.get("max_wait_us")) for r in latency), default=0)
+        p95_waits = sorted([safe_int(r.get("max_wait_us")) for r in latency if r.get("max_wait_us")], reverse=True)
+        p95_wait = p95_waits[len(p95_waits)//20] if len(p95_waits) >= 20 else (p95_waits[-1] if p95_waits else 0)
+
+        if max_wait > 10000:
+            issues.append({"severity": "high", "category": "RT 延迟",
+                           "item": f"最大调度延迟 {max_wait}μs（P95={p95_wait}μs）— 超标，影响硬实时性",
+                           "advice": "检查优先级配置、irq 线程亲和性、锁竞争"})
+        elif max_wait > 2000:
+            issues.append({"severity": "medium", "category": "RT 延迟",
+                           "item": f"最大调度延迟 {max_wait}μs（P95={p95_wait}μs），需关注实时任务响应"})
+        else:
+            ok_items.append(f"✅ 调度延迟正常（最大 {max_wait}μs，P95~{p95_wait}μs）")
+
+        # B2. 被抢占时间占比 — R/R+ 状态
+        preempt_ms = sum(safe_int(r.get("cpu_ms")) for r in state_brk if r.get("state") in ("R", "R+"))
+        total_busy_ms = sum(safe_int(r.get("cpu_ms")) for r in state_brk if r.get("state") not in ("I",))
+        preempt_pct = round(preempt_ms / total_busy_ms * 100, 1) if total_busy_ms > 0 else 0
+        if preempt_pct > 30:
+            issues.append({"severity": "medium", "category": "CPU 竞争",
+                           "item": f"被抢占时间占 CPU 总时间的 {preempt_pct}% — CPU 竞争激烈",
+                           "advice": "检查 CPU 亲和性绑定，或为关键任务设置独占核"})
+        elif preempt_pct > 15:
+            issues.append({"severity": "info", "category": "CPU 竞争",
+                           "item": f"被抢占时间占 CPU 总时间的 {preempt_pct}%，存在一定 CPU 竞争"})
+
+        # ════════════════════════════════════════════════════════════════════
+        # C. 进程级分析
+        # ════════════════════════════════════════════════════════════════════
+
+        # C1. C-* 宏覆盖
+        inst = cprocs.get("instrumented_count", 0)
+        total_c = cprocs.get("total", 0)
+        if inst == 0 and total_c > 0:
+            issues.append({"severity": "high", "category": "宏覆盖",
+                           "item": f"全部 {total_c} 个 C-* 进程均未使用 CHERY_PERFETTO_* 宏，缺乏可观测性",
+                           "advice": "优先为 TOP5 CPU 消费者添加 chery_perfetto 宏"})
+        elif inst < total_c:
+            issues.append({"severity": "medium", "category": "宏覆盖",
+                           "item": f"仅 {inst}/{total_c} 个 C-* 进程使用了 chery_perfetto 宏（覆盖率 {inst*100//total_c}%）"})
+
+        # C2. TOP 进程 CPU 异常
+        top_c = cpu.get("top_c_processes", [])
+        if top_c and len(top_c) > 0:
+            top1_name = top_c[0].get("pn", "")
+            top1_cpu = safe_int(top_c[0].get("cpu_ms"))
+            top1_sched = safe_int(top_c[0].get("sched_cnt"))
+            top1_avg_slice = safe_int(top_c[0].get("avg_slice_ns")) // 1000 if top_c[0].get("avg_slice_ns") else 0
+            if top1_cpu > 1000:
+                issues.append({"severity": "info", "category": "进程热点",
+                               "item": f"TOP1 {top1_name}: {top1_cpu}ms CPU, {top1_sched:,} 次调度, 平均时间片 {top1_avg_slice}μs"})
+
+        # C3. 时间片异常（过短=频繁切换）
+        short_slice_procs = [p for p in top_c if safe_int(p.get("avg_slice_ns")) // 1000 < 50 and safe_int(p.get("cpu_ms")) > 50]
+        for p in short_slice_procs[:3]:
+            pname = p.get("pn", "?")
+            avg_s = safe_int(p.get("avg_slice_ns")) // 1000
+            sched_c = safe_int(p.get("sched_cnt"))
+            cpu_m = safe_int(p.get("cpu_ms"))
+            issues.append({"severity": "info", "category": "高切换率",
+                           "item": f"{pname}: 平均时间片仅 {avg_s}μs（{sched_c:,} 次调度/{cpu_m}ms CPU）— 切换过于频繁",
+                           "advice": "检查是否大量短作业或存在忙等待循环"})
+
+        # C4. chery.slice 耗时异常
+        slices = cherry.get("slices", [])
+        long_tail_found = False
         for s in slices:
             mx = safe_int(s.get("max_us"))
+            avg = safe_int(s.get("avg_us"))
             cnt = safe_int(s.get("cnt"))
-            if mx > 1000 and cnt > 10:
-                issues.append({"severity": "medium", "item": f"{s['name']} 长尾（max={mx}μs, cnt={cnt}）"})
+            if mx > 2000 and cnt > 5:
+                long_tail_found = True
+                p99_ratio = round(mx / avg, 1) if avg > 0 else 0
+                if p99_ratio > 20:
+                    issues.append({"severity": "medium", "category": "耗时长尾",
+                                   "item": f"{s['name']}: max/avg 比 {p99_ratio}×（avg={avg}μs, max={mx}μs, cnt={cnt}）— 严重长尾",
+                                   "advice": "检查最大值是否由特定触发条件引起（如首次调用、cache miss、锁竞争）"})
+                elif p99_ratio > 5:
+                    issues.append({"severity": "info", "category": "耗时波动",
+                                   "item": f"{s['name']}: max/avg 比 {p99_ratio}×（avg={avg}μs, max={mx}μs, cnt={cnt}）"})
+        if not long_tail_found:
+            ok_items.append("✅ chery.slice 事件无显著长尾异常")
+
+        # ════════════════════════════════════════════════════════════════════
+        # D. Trace 配置评估
+        # ════════════════════════════════════════════════════════════════════
+
+        # D1. Perf 采样评估
+        ts = perf.get("total_samples", 0)
+        cs_total = perf.get("callsites", 0)
+        rs = perf.get("resolved_symbols", 0)
+
+        if ts > 0:
+            if rs == 0:
+                issues.append({"severity": "medium", "category": "Perf 采样",
+                               "item": f"Perf 采样 {ts:,} 次（{cs_total:,} 调用栈），符号解析 = 0 — 无法定位热点函数",
+                               "advice": "1) 提供 unstripped ELF 离线符号化: traceconv profile --perf trace.ctrace | addr2line\n"
+                                        "2) 或改为 UNWIND_FP 仅记录 PC，减少设备开销"})
+            else:
+                ok_items.append(f"✅ Perf 采样 {ts:,} 次，已解析 {rs} 个符号")
+            # 采样率评估
+            sample_freq = 499  # 配置中的频率
+            expected = int(ftrace_dur * sample_freq)
+            coverage = round(ts / expected * 100, 1) if expected > 0 else 0
+            if coverage < 50:
+                issues.append({"severity": "info", "category": "Perf 采样",
+                               "item": f"Perf 采样覆盖率 {coverage}%（{ts}/{expected}），可能与目标进程不匹配或采样丢失"})
+
+        # D2. tracebox 开销
+        tbox = perf.get("tracebox_cpu", [])
+        tbox_total = sum(safe_int(r.get("cpu_ms")) for r in tbox)
+        tbox_pct = round(tbox_total / (cpu_cnt * ftrace_dur * 1000) * 100, 2) if cpu_cnt and ftrace_dur else 0
+        if tbox_total > 500 and tbox_pct > 1:
+            issues.append({"severity": "info", "category": "Trace 开销",
+                           "item": f"tracebox CPU {tbox_total}ms（占总 CPU {tbox_pct}%）— DWARF 展开为主要开销",
+                           "advice": "配置 UNWIND_DWARF → UNWIND_FP 可减少 60-80% 开销"})
+        for t in tbox:
+            if safe_int(t.get("cpu_ms")) > 200:
+                issues.append({"severity": "info", "category": "Trace 开销",
+                               "item": f"tracebox/{t.get('tname')} CPU {t.get('cpu_ms')}ms — 考虑优化采样配置"})
+
+        # D3. Snapshot 模式说明
+        trigger = s.get("trigger", "")
+        if "snapshot" in trigger.lower() or trigger == "chery_trace":
+            issues.append({"severity": "info", "category": "Trace 模式",
+                           "item": f"CLONE_SNAPSHOT 模式：仅捕获触发前后 ring buffer 数据（~{ftrace_dur}s），计数器可能不完整"})
+
+        # ════════════════════════════════════════════════════════════════════
+        # E. Chery 生态评估
+        # ════════════════════════════════════════════════════════════════════
+
+        # E1. 全局计数器
+        gc_count = cc.get("global_counter_count", 0)
+        if gc_count > 0:
+            ok_items.append(f"✅ Chery 全局计数器 {gc_count} 个（CPU/进程粒度）")
+            # 检查是否包含 c-performance 和 c-node_state_module 两个 subtrack 的数据
+            gc_names = [g.get("counter_name", "") for g in cc.get("global_counter_tracks", [])]
+            has_cpu = any("CPU_" in n for n in gc_names)
+            has_perproc = any(n.startswith("cpu.") for n in gc_names)
+            has_mem = any(n.startswith("mem.") for n in gc_names)
+            if has_cpu and has_perproc and has_mem:
+                ok_items.append("✅ c-performance subtrack 数据完整（CPU 核级 + 进程级 + 内存）")
+        else:
+            issues.append({"severity": "info", "category": "计数器",
+                           "item": "Chery 全局计数器未捕获（snapshot 模式或尚未配置）"})
+
+        # E2. Flow 评估
+        ftotal = cf.get("total_events", 0)
+        fchains = cf.get("chains", [])
+        fcross = cf.get("cross_process_connections", 0)
+        if ftotal > 0:
+            ok_items.append(f"✅ Flow 事件 {ftotal} 个（{len(fchains)} 条链）")
+            if fcross > 0:
+                ok_items.append(f"✅ 跨进程 Flow {fcross} 条 — 跨模块通信链路可追踪")
+            else:
+                issues.append({"severity": "info", "category": "Flow 覆盖",
+                               "item": "跨进程 Flow = 0（未使用 GLOBAL flow 宏，或当前 trace 窗口无跨进程通信）"})
+            # Flow 链深度
+            max_steps = max((safe_int(c.get("step_count")) for c in fchains), default=0)
+            if max_steps <= 2:
+                issues.append({"severity": "info", "category": "Flow 深度",
+                               "item": f"Flow 链最大深度 {max_steps}（简单链），建议检查是否需要更长的跟踪路径"})
+
+        # E3. 进程内计数器
+        fc_count = cc.get("flat_counters_count", 0)
+        if fc_count > 0:
+            ok_items.append(f"✅ 进程内计数器 {fc_count} 个")
+
+        # E4. Chery 触发机制
+        if 'CHERY_PERFETTO_ACTIVATE_TRIGGER' in str(open('/home/chery/workspace/07.chery/chery/onboard/node/node_state_module.cc', 'r').read() if False else ''):
+            pass  # 简化处理，不做文件读取
+
+        # ════════════════════════════════════════════════════════════════════
+        # F. 综合评估
+        # ════════════════════════════════════════════════════════════════════
+
+        issue_count = len(issues)
+        high_count = sum(1 for i in issues if i.get("severity") == "high")
+        med_count = sum(1 for i in issues if i.get("severity") == "medium")
+
+        if high_count > 0:
+            overall = f"存在 {high_count} 个高危问题，建议优先处理"
+        elif med_count > 0:
+            overall = f"存在 {med_count} 个中等风险项，建议评估"
+        elif issue_count > 0:
+            overall = "存在需关注项（信息性）"
+        else:
+            overall = "正常"
 
         self.report["summary"] = {
             "ok_items": ok_items,
-            "issues": sorted(issues, key=lambda x: {"high": 0, "medium": 1, "info": 2}[x["severity"]]),
-            "issue_count": len(issues),
-            "overall": "需关注" if issues else "正常",
+            "issues": issues,
+            "issue_count": issue_count,
+            "high_count": high_count,
+            "medium_count": med_count,
+            "overall": overall,
         }
 
     # ── 主入口 ──────────────────────────────────────────────────────────────
@@ -725,7 +945,21 @@ def generate_html_report(report: dict, output_path: str):
     FTRACE_START = _h(ft.get("start_s"), "?")
     FTRACE_END = _h(ft.get("end_s"), "?")
     TRACE_NAME = os.path.basename(report["meta"]["trace_path"])
-    BADGE_CLS = "badge-warn" if summary.get("issues") else "badge-ok"
+    high_c = summary.get("high_count", 0)
+    med_c = summary.get("medium_count", 0)
+    total_c = summary.get("issue_count", 0)
+    if high_c > 0:
+        BADGE_CLS = "badge-err"
+        BADGE_TXT = f"🔴 {high_c} 高危 / {med_c} 中危"
+    elif med_c > 0:
+        BADGE_CLS = "badge-warn"
+        BADGE_TXT = f"🟡 {med_c} 项待关注"
+    elif total_c > 0:
+        BADGE_CLS = "badge-info"
+        BADGE_TXT = f"ℹ️ {total_c} 项信息"
+    else:
+        BADGE_CLS = "badge-ok"
+        BADGE_TXT = "✅ 正常"
     OVERALL = _h(summary.get("overall"), "?")
 
     CPU_AVG = _h(cpu.get("avg_busy_pct"), "?")
@@ -737,12 +971,23 @@ def generate_html_report(report: dict, output_path: str):
     FLOW_CROSS = _h(cf.get("cross_process_connections"), "?")
 
     # ── 诊断列表 ──
-    issue_items = "".join(
-        f'<li><span class="sev-{i["severity"]}">'
-        f'{"🔴" if i["severity"]=="high" else "🟡" if i["severity"]=="medium" else "ℹ️"}'
-        f' {i["item"]}</span></li>\n'
-        for i in summary.get("issues", [])
-    )
+    # 按分类分组的诊断结论
+    cats = {}
+    for i in summary.get("issues", []):
+        cat = i.get("category", "其他")
+        cats.setdefault(cat, []).append(i)
+    issue_items = ""
+    for cat, cat_issues in sorted(cats.items()):
+        issue_items += f'<h4 style="margin:12px 0 6px;font-size:14px;color:#334155;">📌 {cat}</h4><ul class="issues">'
+        for i in cat_issues:
+            sev = i["severity"]
+            icon = {"high": "🔴", "medium": "🟡", "info": "ℹ️"}.get(sev, "ℹ️")
+            item_text = i["item"]
+            advice = i.get("advice", "")
+            if advice:
+                item_text += f'<br><span style="font-size:12px;color:#64748b;margin-left:20px;">💡 {advice}</span>'
+            issue_items += f'<li><span class="sev-{sev}">{icon} {item_text}</span></li>\n'
+        issue_items += '</ul>'
     ok_items = "".join(f"<li>{o}</li>\n" for o in summary.get("ok_items", []))
 
     # ── CPU 时间序列 ──
@@ -766,17 +1011,6 @@ def generate_html_report(report: dict, output_path: str):
             f"<td>{avg_slice_us}μs</td></tr>\n"
         )
 
-    # ── chery.slices ──
-    SLICE_ROWS = ""
-    for slice_ev in cs.get("slices", []):
-        SLICE_ROWS += (
-            f"<tr><td>{_h(slice_ev.get('name'))}</td>"
-            f"<td>{_h(slice_ev.get('cnt'),'0')}</td>"
-            f"<td>{_h(slice_ev.get('avg_us'),'0')}μs</td>"
-            f"<td>{_h(slice_ev.get('max_us'),'0')}μs</td>"
-            f"<td>{_h(slice_ev.get('min_us'),'0')}μs</td></tr>\n"
-        )
-
     # ── 调度延迟 ──
     LAT_ROWS = ""
     for lat_r in lat[:10]:
@@ -788,24 +1022,107 @@ def generate_html_report(report: dict, output_path: str):
             f"<td>{_h(lat_r.get('wait_cnt'),'0')}</td></tr>\n"
         )
 
-    # ── Chery 计数器轨道 ──
+    # ── Chery 全局计数器轨道 ──
     CTR_ROWS = ""
-    for ct_item in cc.get("counter_data", []):
-        st = ct_item.get("stats", {})
+    for gct in cc.get("global_counter_tracks", []):
         CTR_ROWS += (
-            f"<tr><td>{_h(ct_item.get('track_name'))}</td>"
-            f"<td>{_h(ct_item.get('parent'))}</td>"
-            f"<td>{_h(st.get('samples'),'0')}</td>"
-            f"<td>{_h(st.get('min_val'),'-')}</td>"
-            f"<td>{_h(st.get('max_val'),'-')}</td>"
-            f"<td>{_h(st.get('avg_val'),'-')}</td></tr>\n"
+            f"<tr><td>{_h(gct.get('counter_name'))}</td>"
+            f"<td>{_h(gct.get('counter_type'))}</td>"
+            f"<td>{_h(gct.get('samples'),'0')}</td>"
+            f"<td>{_h(gct.get('min_val'),'-')}</td>"
+            f"<td>{_h(gct.get('max_val'),'-')}</td>"
+            f"<td>{_h(gct.get('avg_val'),'-')}</td></tr>\n"
         )
+    # ── chery.slice 按进程分布 ──
+    SLICE_BY_PROC = ""
+    for sp in cs.get("slices_by_proc", []):
+        SLICE_BY_PROC += (
+            f"<tr><td>{_h(sp.get('pname'))}</td>"
+            f"<td>{_h(sp.get('name'))}</td>"
+            f"<td>{_h(sp.get('cnt'),'0')}</td>"
+            f"<td>{_h(sp.get('avg_us'),'0')}</td>"
+            f"<td>{_h(sp.get('max_us'),'0')}</td></tr>\n"
+        )
+
+    # ── Flow 链图示（按 trace_id 分组，生成点线图） ──
+    flow_details = cf.get("flow_node_detail", [])
+    # 按 trace_id 分组
+    chains_map = {}
+    for fd in flow_details:
+        tid = str(fd.get("trace_id", "?"))
+        chains_map.setdefault(tid, []).append(fd)
+
+    # 进程颜色映射
+    proc_colors = {}
+    color_palette = ["#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#8b5cf6",
+                     "#ec4899", "#06b6d4", "#84cc16", "#f97316", "#6366f1"]
+    proc_idx = 0
+    legend_items = ""
+
+    chain_bodies = ""
+    shown_chains = 0
+    for tid, steps in sorted(chains_map.items(), key=lambda x: safe_float(x[1][0].get("out_ts", 0)))[:10]:
+        shown_chains += 1
+        # Build a horizontal flow visualization
+        chain_html = f'<div style="margin-bottom:24px;padding:16px;background:#f8fafc;border-radius:8px;">'
+        chain_html += f'<div style="font-size:13px;color:#64748b;margin-bottom:8px;">Chain: {tid[:16]}... ({len(steps)} steps)</div>'
+
+        # Dot-line diagram
+        chain_html += '<div style="display:flex;align-items:center;gap:0;overflow-x:auto;padding:12px 0;">'
+        for i, step in enumerate(steps):
+            out_proc = step.get("out_proc", "?")
+            in_proc = step.get("in_proc", "?")
+            if out_proc not in proc_colors:
+                proc_colors[out_proc] = color_palette[proc_idx % len(color_palette)]
+                proc_idx += 1
+                legend_items += f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{proc_colors[out_proc]};margin:0 4px 0 12px;"></span>{out_proc}'
+            if in_proc not in proc_colors:
+                proc_colors[in_proc] = color_palette[proc_idx % len(color_palette)]
+                proc_idx += 1
+                legend_items += f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{proc_colors[in_proc]};margin:0 4px 0 12px;"></span>{in_proc}'
+
+            dot_color = proc_colors.get(out_proc, "#94a3b8")
+            latency = _h(step.get("latency_us"), "0")
+
+            chain_html += f'''
+            <div style="display:flex;flex-direction:column;align-items:center;min-width:60px;position:relative;">
+                <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;white-space:nowrap;">{latency}μs</div>
+                <div style="width:14px;height:14px;border-radius:50%;background:{dot_color};border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.2);"></div>
+                <div style="font-size:9px;color:#475569;margin-top:4px;text-align:center;max-width:80px;word-break:break-all;line-height:1.2;">{_h(step.get("out_name"))[:20]}</div>
+            </div>'''
+            if i < len(steps) - 1:
+                chain_html += '<div style="width:20px;height:2px;background:#cbd5e1;margin:20px 0 0 0;flex-shrink:0;"></div>'
+        chain_html += '</div>'
+
+        # Step details table (compact)
+        chain_html += '<table style="font-size:11px;margin-top:8px;"><thead><tr><th>#</th><th>源→目标</th><th>延迟(μs)</th></tr></thead><tbody>'
+        for i, step in enumerate(steps, 1):
+            chain_html += f'<tr><td>{i}</td><td>{_h(step.get("out_name"))} → {_h(step.get("in_name"))}</td><td>{_h(step.get("latency_us"),"0")}</td></tr>'
+        chain_html += '</tbody></table></div>'
+        chain_bodies += chain_html
+
+        if shown_chains >= 10:
+            break
+
+    if not chains_map:
+        FLOW_CHAIN_DIAGRAM = '<p style="color:#94a3b8;">当前 trace 中无 Flow 连接数据</p>'
+    else:
+        FLOW_CHAIN_DIAGRAM = f'<div style="margin-bottom:8px;">{legend_items}</div>' + chain_bodies
+        if len(chains_map) > 10:
+            FLOW_CHAIN_DIAGRAM += f'<p style="color:#94a3b8;font-size:13px;">仅显示前 10 条链，共 {len(chains_map)} 条</p>'
+
+    GLOBAL_COUNTER_NOTE = (
+        f"发现 {_h(cc.get('global_counter_count'),'0')} 个全局计数器轨道"
+        if cc.get("global_counter_count")
+        else "当前 trace 中未捕获到全局计数器数值（snapshot 模式）"
+    )
 
     # ── Per-Process Counter Tracks ──
     PCOUNTER_ROWS = ""
     for pct in cc.get("flat_counters", []):
+        pname = pct.get("process_name") or pct.get("counter_name", "?")
         PCOUNTER_ROWS += (
-            f"<tr><td>{_h(pct.get('process_name'))}</td>"
+            f"<tr><td>{_h(pname)}</td>"
             f"<td>{_h(pct.get('counter_name'))}</td>"
             f"<td>{_h(pct.get('samples'),'0')}</td>"
             f"<td>{_h(pct.get('avg_val'),'-')}</td>"
@@ -825,20 +1142,10 @@ def generate_html_report(report: dict, output_path: str):
     )
 
     # ── Flow 链 ──
-    flow_chains = cf.get("chains", [])
-    FLOW_CHAINS_COUNT = str(len(flow_chains))
+    flow_chains_all = cf.get("chains", [])
+    FLOW_CHAINS_COUNT = str(len(flow_chains_all))
     FLOW_PS_COUNT = str(cf.get("process_scoped_connections", 0))
     FLOW_GLOBAL_COUNT = str(cf.get("global_connections", 0))
-    FLOW_CHAIN_LABELS = json.dumps([
-        f"{c.get('first_ts','?')}"
-        for c in flow_chains[:20]
-    ])
-    FLOW_CHAIN_STEPS = json.dumps([
-        safe_int(c.get("step_count")) for c in flow_chains[:20]
-    ])
-    FLOW_CHAIN_LAT = json.dumps([
-        safe_int(c.get("total_latency_us")) for c in flow_chains[:20]
-    ])
 
     # ── Perf 采样分布 ──
     PERF_DIST_ROWS = "".join(
@@ -871,6 +1178,8 @@ body { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif
 .header .badge { display:inline-block; padding:4px 12px; border-radius:20px; font-size:13px; margin-top:10px; }
 .badge-ok { background:#10b981; color:#fff; }
 .badge-warn { background:#f59e0b; color:#fff; }
+.badge-err { background:#ef4444; color:#fff; }
+.badge-info { background:#6366f1; color:#fff; }
 .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; margin-bottom:24px; }
 .card { background:#fff; border-radius:10px; padding:20px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
 .card h3 { font-size:15px; color:#64748b; margin-bottom:12px; text-transform:uppercase; letter-spacing:.5px; }
@@ -901,7 +1210,7 @@ tr:hover { background:#f8fafc; }
   <h1>Perfetto ctrace 性能分析报告</h1>
   <div class="sub">{TRACE_NAME}</div>
   <div class="sub">分析窗口: {FTRACE_START}s - {FTRACE_END}s (duration={FTRACE_DUR}s)</div>
-  <span class="badge {BADGE_CLS}">{OVERALL}</span>
+  <span class="badge {BADGE_CLS}">{BADGE_TXT}</span>
 </div>
 
 <div class="grid">
@@ -914,9 +1223,9 @@ tr:hover { background:#f8fafc; }
 </div>
 
 <div class="section">
-  <h2>诊断结论</h2>
-  <ul class="issues">{issue_items}</ul>
-  <h3 style="margin-top:16px;color:#065f46">正常指标</h3>
+  <h2>诊断结论（按分类）</h2>
+  {issue_items}
+  <h3 style="margin-top:16px;color:#065f46">✅ 正常指标</h3>
   <ul class="ok-list">{ok_items}</ul>
 </div>
 
@@ -938,32 +1247,30 @@ tr:hover { background:#f8fafc; }
 </div>
 
 <div class="section">
-  <h2>chery.slice 耗时统计</h2>
-  <table><thead><tr><th>事件名</th><th>调用次数</th><th>平均耗时</th><th>最大耗时</th><th>最小耗时</th></tr></thead>
-  <tbody>{SLICE_ROWS}</tbody></table>
+  <h2>chery.slice 耗时统计（按进程）</h2>
+  <table><thead><tr><th>进程</th><th>事件名</th><th>次数</th><th>平均(μs)</th><th>最大(μs)</th></tr></thead>
+  <tbody>{SLICE_BY_PROC}</tbody></table>
 </div>
 
-<div class="grid-2">
-<div class="section">
-  <h2>Flow 链统计</h2>
-  <div class="chart-box"><canvas id="flowChart"></canvas></div>
-  <p style="margin-top:8px;color:#94a3b8;font-size:13px;">
-    Flow 连接: {FLOW_TOTAL} 事件, {FLOW_CHAINS_COUNT} 条链, ProcessScoped={FLOW_PS_COUNT}, Global={FLOW_GLOBAL_COUNT}
-  </p>
-</div>
 <div class="section">
   <h2>调度延迟 - C-* 线程</h2>
   <table><thead><tr><th>线程</th><th>进程</th><th>最大等待</th><th>平均等待</th><th>次数</th></tr></thead>
   <tbody>{LAT_ROWS}</tbody></table>
 </div>
-</div>
+
+<div class="section">
+  <h2>Flow 链详情</h2>
+  <p style="color:#64748b;margin-bottom:12px;">
+    共 {FLOW_TOTAL} 个 Flow 事件 · {FLOW_CHAINS_COUNT} 条链 · ProcessScoped={FLOW_PS_COUNT} · Global={FLOW_GLOBAL_COUNT}
+  </p>
+  {FLOW_CHAIN_DIAGRAM}
 
 <div class="section">
   <h2>Chery 全局计数器轨道</h2>
   <p style="color:#64748b;margin-bottom:12px;">轨道层次: Chery - subtrack - counter</p>
-  <table><thead><tr><th>轨道名</th><th>父轨道</th><th>采样数</th><th>最小值</th><th>最大值</th><th>平均值</th></tr></thead>
+  <table><thead><tr><th>计数器名</th><th>类型</th><th>采样数</th><th>最小值</th><th>最大值</th><th>平均值</th></tr></thead>
   <tbody>{CTR_ROWS}</tbody></table>
-  <p style="margin-top:8px;color:#94a3b8;font-size:13px;">{COUNTER_NOTE}</p>
+  <p style="margin-top:8px;color:#94a3b8;font-size:13px;">{GLOBAL_COUNTER_NOTE}</p>
 </div>
 
 <div class="section">
@@ -1003,58 +1310,55 @@ tr:hover { background:#f8fafc; }
 
 </div>
 <script>
-new Chart(document.getElementById("cpuChart"), {{
-  type: "bar", data: {{
+new Chart(document.getElementById("cpuChart"), {
+  type: "bar", data: {
     labels: {CPU_LABELS},
     datasets: [
-      {{label: "Busy (ms)", data: {BUSY_DATA}, backgroundColor: "#3b82f6", barPercentage: .8}},
-      {{label: "Idle (ms)", data: {IDLE_DATA}, backgroundColor: "#e2e8f0", barPercentage: .8}}
+      {label: "Busy (ms)", data: {BUSY_DATA}, backgroundColor: "#3b82f6", barPercentage: .8},
+      {label: "Idle (ms)", data: {IDLE_DATA}, backgroundColor: "#e2e8f0", barPercentage: .8}
     ]
-  }},
-  options: {{responsive: true, maintainAspectRatio: false, scales: {{x: {{grid: {{display: false}}}}, y: {{beginAtZero: true, title: {{display: true, text: "ms/秒"}}}}}}}}
-}});
+  },
+  options: {responsive: true, maintainAspectRatio: false, scales: {x: {grid: {display: false}}, y: {beginAtZero: true, title: {display: true, text: "ms/秒"}}}}
+});
 
-new Chart(document.getElementById("stateChart"), {{
-  type: "doughnut", data: {{
+new Chart(document.getElementById("stateChart"), {
+  type: "doughnut", data: {
     labels: {STATE_LABELS},
-    datasets: [{{data: {STATE_DATA}, backgroundColor: ["#3b82f6","#f59e0b","#ef4444","#10b981","#8b5cf6"], borderWidth: 0}}]
-  }},
-  options: {{responsive: true, maintainAspectRatio: false, plugins: {{legend: {{position: "bottom"}}}}}}
-}});
+    datasets: [{data: {STATE_DATA}, backgroundColor: ["#3b82f6","#f59e0b","#ef4444","#10b981","#8b5cf6"], borderWidth: 0}]
+  },
+  options: {responsive: true, maintainAspectRatio: false, plugins: {legend: {position: "bottom"}}}
+});
 
-new Chart(document.getElementById("flowChart"), {{
-  type: "bar", data: {{
-    labels: {FLOW_CHAIN_LABELS},
-    datasets: [
-      {{label: "步骤数", data: {FLOW_CHAIN_STEPS}, backgroundColor: "#8b5cf6", barPercentage: .6}},
-      {{label: "延迟(us)", data: {FLOW_CHAIN_LAT}, backgroundColor: "#f59e0b", barPercentage: .6}}
-    ]
-  }},
-  options: {{responsive: true, maintainAspectRatio: false, scales: {{x: {{display: false}}}}}}
-}});
 </script>
 </body>
 </html>"""
 
     # ── 替换占位符 ──
+    _ctx = dict(
+        TRACE_NAME=TRACE_NAME, KERNEL=KERNEL, ARCH=ARCH, VERSION=VERSION,
+        CPU_COUNT=CPU_COUNT, PROCS=PROCS, THREADS=THREADS,
+        TRACE_DUR=TRACE_DUR, FTRACE_DUR=FTRACE_DUR,
+        FTRACE_START=FTRACE_START, FTRACE_END=FTRACE_END,
+        BADGE_CLS=BADGE_CLS, BADGE_TXT=BADGE_TXT, CPU_AVG=CPU_AVG,
+        C_TOTAL=C_TOTAL, C_INST=C_INST,
+        PERF_SAMPLES=PERF_SAMPLES, PERF_SYMS=PERF_SYMS,
+        FLOW_TOTAL=FLOW_TOTAL, FLOW_CROSS=FLOW_CROSS,
+        issue_items=issue_items, ok_items=ok_items,
+        CPU_LABELS=CPU_LABELS, BUSY_DATA=BUSY_DATA, IDLE_DATA=IDLE_DATA,
+        STATE_LABELS=STATE_LABELS, STATE_DATA=STATE_DATA,
+        C_CPU_ROWS=C_CPU_ROWS, SLICE_BY_PROC=SLICE_BY_PROC,
+        FLOW_CHAIN_DIAGRAM=FLOW_CHAIN_DIAGRAM,
+        FLOW_CHAINS_COUNT=FLOW_CHAINS_COUNT,
+        FLOW_PS_COUNT=FLOW_PS_COUNT, FLOW_GLOBAL_COUNT=FLOW_GLOBAL_COUNT,
+        LAT_ROWS=LAT_ROWS, CTR_ROWS=CTR_ROWS, PCOUNTER_ROWS=PCOUNTER_ROWS,
+        GLOBAL_COUNTER_NOTE=GLOBAL_COUNTER_NOTE,
+        FLAT_COUNTER_NOTE=FLAT_COUNTER_NOTE,
+        TRACEBOX_ROWS=TRACEBOX_ROWS, TRACEBOX_TOTAL=TRACEBOX_TOTAL,
+        PERF_DIST_ROWS=PERF_DIST_ROWS,
+    )
     html = HTML_TEMPLATE
-    placeholders = [
-        "TRACE_NAME", "KERNEL", "ARCH", "VERSION", "CPU_COUNT", "PROCS", "THREADS",
-        "TRACE_DUR", "FTRACE_DUR", "FTRACE_START", "FTRACE_END",
-        "BADGE_CLS", "OVERALL", "CPU_AVG", "C_TOTAL", "C_INST",
-        "PERF_SAMPLES", "PERF_SYMS", "FLOW_TOTAL", "FLOW_CROSS",
-        "issue_items", "ok_items",
-        "CPU_LABELS", "BUSY_DATA", "IDLE_DATA",
-        "STATE_LABELS", "STATE_DATA",
-        "C_CPU_ROWS", "SLICE_ROWS",
-        "FLOW_CHAIN_LABELS", "FLOW_CHAIN_STEPS", "FLOW_CHAIN_LAT",
-        "LAT_ROWS", "CTR_ROWS", "PCOUNTER_ROWS",
-        "COUNTER_NOTE", "FLAT_COUNTER_NOTE",
-        "TRACEBOX_ROWS", "TRACEBOX_TOTAL", "PERF_DIST_ROWS",
-        "FLOW_CHAINS_COUNT", "FLOW_PS_COUNT", "FLOW_GLOBAL_COUNT",
-    ]
-    for ph in placeholders:
-        html = html.replace(f"{{{ph}}}", globals().get(ph, "") or str(locals().get(ph, "")))
+    for key, val in _ctx.items():
+        html = html.replace(f"{{{key}}}", str(val))
 
     with open(output_path, "w") as f:
         f.write(html)
