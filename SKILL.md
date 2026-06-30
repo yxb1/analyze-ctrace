@@ -24,7 +24,6 @@ allowed-tools: Read, Bash, Agent
 ```
 /analyze-ctrace <trace.ctrace>                           # 标准分析（生成 HTML 报告）
 /analyze-ctrace <trace.ctrace> --deep                     # 深度分析（Workflow 并行）
-/analyze-ctrace <trace.ctrace> --process C-NODE_MODULE     # 只分析指定进程
 /analyze-ctrace <trace.ctrace> -o /tmp/my_report.html      # 自定义输出路径
 ```
 

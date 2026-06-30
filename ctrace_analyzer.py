@@ -18,7 +18,7 @@ ctrace_analyzer.py — Perfetto ctrace 性能分析引擎 v2.0
 Usage:
     ctrace_analyzer.py <trace.ctrace>
     ctrace_analyzer.py <trace.ctrace> --output report.html
-    ctrace_analyzer.py <trace.ctrace> --process C-NODE_MODULE
+    ctrace_analyzer.py <trace.ctrace>
 """
 
 import argparse
@@ -120,11 +120,10 @@ class CtraceAnalyzer:
     - 不伪造、不推断任何数据
     """
 
-    def __init__(self, trace_path: str, process_filter: str = None):
+    def __init__(self, trace_path: str):
         self.trace = os.path.abspath(trace_path)
         self.trace_dir = os.path.dirname(self.trace)
         self.trace_name = os.path.basename(self.trace)
-        self.process_filter = process_filter
 
         # 分析窗口（将在 detect_ftrace_window 中设置）
         self.ftrace_start_s = None
@@ -273,16 +272,43 @@ class CtraceAnalyzer:
         """)
 
         # C-* CPU
-        c_clause = f"process.name = '{self.process_filter}'" if self.process_filter else "process.name GLOB 'C-*'"
         top_c = run_query(self.trace, f"""
             SELECT process.name AS pn,
                    CAST(SUM(sched.dur)/1e6 AS INTEGER) AS cpu_ms,
                    CAST(COUNT(*) AS INTEGER) AS sched_cnt,
                    CAST(AVG(sched.dur) AS INTEGER) AS avg_slice_ns
             FROM sched_slice AS sched JOIN thread USING(utid) JOIN process USING(upid)
-            WHERE sched.dur>0 AND sched.dur<10000000000 AND {c_clause} AND {tw.replace('sched.','sched.')}
+            WHERE sched.dur>0 AND sched.dur<10000000000 AND process.name GLOB 'C-*' AND {tw.replace('sched.','sched.')}
             GROUP BY process.name ORDER BY cpu_ms DESC
         """)
+
+        # C-* 进程CPU随时间变化（每秒，用于时间序列图）
+        c_cpu_timeseries = run_query(self.trace, f"""
+            SELECT CAST(sched.ts/1e9 AS INTEGER) AS time_s,
+                   process.name AS pname,
+                   CAST(SUM(sched.dur)/1e6 AS INTEGER) AS cpu_ms
+            FROM sched_slice AS sched
+            JOIN thread USING(utid) JOIN process USING(upid)
+            WHERE process.name GLOB 'C-*'
+              AND sched.dur > 0 AND sched.dur < 10000000000
+              AND sched.ts/1e9 BETWEEN {self.ftrace_start_s} AND {self.ftrace_end_s}
+            GROUP BY time_s, process.name
+            ORDER BY time_s, cpu_ms DESC
+        """)
+        # 重组为每个进程一条时间序列
+        import itertools
+        c_cpu_ts_by_proc = {}
+        for row in c_cpu_timeseries:
+            pn = row.get("pname", "?")
+            ts = row.get("time_s", "0")
+            cpu = safe_int(row.get("cpu_ms"))
+            c_cpu_ts_by_proc.setdefault(pn, {}).update({ts: cpu})
+
+        # 所有出现的时间点
+        all_times = sorted(set(r.get("time_s") for r in c_cpu_timeseries if r.get("time_s")))
+        c_cpu_series = {}
+        for pn, ts_map in c_cpu_ts_by_proc.items():
+            c_cpu_series[pn] = [safe_int(ts_map.get(t, 0)) for t in all_times]
 
         self.report["cpu"] = {
             "per_second": per_sec,
@@ -291,6 +317,8 @@ class CtraceAnalyzer:
             "state_breakdown": state_brk,
             "top_all": top_all,
             "top_c_processes": top_c,
+            "c_cpu_times": all_times,
+            "c_cpu_series": c_cpu_series,
         }
 
     # ── Phase 4: chery.slice 耗时 ──────────────────────────────────────────
@@ -332,11 +360,31 @@ class CtraceAnalyzer:
             ORDER BY process.name, avg_us DESC
         """)
 
+        # chery.slice 时间序列（每个事件的时间点，用于曲线图）
+        slice_timeseries = run_query(self.trace, """
+            SELECT slice.name, slice.ts/1e9 AS time_s,
+                   slice.dur/1000 AS dur_us, process.name AS pname
+            FROM slice JOIN thread_track ON slice.track_id = thread_track.id
+            JOIN thread USING(utid) JOIN process USING(upid)
+            WHERE slice.category = 'chery.slice' AND slice.dur > 0
+            ORDER BY time_s
+        """)
+        # 按进程分组
+        slice_ts_by_proc = {}
+        for row in slice_timeseries:
+            pn = row.get("pname", "?")
+            slice_ts_by_proc.setdefault(pn, []).append({
+                "name": row.get("name"),
+                "time_s": safe_float(row.get("time_s")),
+                "dur_us": safe_int(row.get("dur_us")),
+            })
+
         self.report["chery_slices"] = {
             "categories": categories,
             "slices": slices,
             "long_slices_ms": long_slices,
             "slices_by_proc": slices_by_proc,
+            "slice_timeseries": slice_ts_by_proc,
         }
 
     # ── Phase 5: Chery 全局计数器轨道分析 ─────────────────────────────────
@@ -415,6 +463,23 @@ class CtraceAnalyzer:
             GROUP BY slice.name, process.name ORDER BY cnt DESC
         """)
 
+        # 平面计数器时间序列（用于曲线图）
+        fc_timeseries = run_query(self.trace, """
+            SELECT ct.name AS counter_name, c.ts/1e9 AS time_s, c.value
+            FROM counter AS c
+            JOIN counter_track AS ct ON c.track_id = ct.id
+            WHERE ct.type IN ('counter_track_event', 'process_counter_track_event')
+              AND c.ts/1e9 BETWEEN """ + f"{self.ftrace_start_s} AND {self.ftrace_end_s}" + """
+            ORDER BY ct.name, c.ts
+        """)
+        fc_ts_by_name = {}
+        for row in fc_timeseries:
+            cn = row.get("counter_name", "?")
+            fc_ts_by_name.setdefault(cn, []).append({
+                "time_s": safe_float(row.get("time_s")),
+                "value": safe_float(row.get("value")),
+            })
+
         # 汇总报告
         self.report["chery_counters"] = {
             "track_hierarchy_found": bool(hierarchy),
@@ -425,6 +490,7 @@ class CtraceAnalyzer:
             "flat_counters_count": len(flat_counters),
             "chery_counter_events": chery_counter_events,
             "chery_counter_events_count": len(chery_counter_events),
+            "fc_timeseries": fc_ts_by_name,
         }
 
     # ── Phase 6: Chery Flow 连接性分析 ────────────────────────────────────
@@ -533,7 +599,6 @@ class CtraceAnalyzer:
 
     def analyze_sched_latency(self):
         tw = self._time_filter()
-        c_clause = f"process.name = '{self.process_filter}'" if self.process_filter else "process.name GLOB 'C-*'"
 
         latency = run_query(self.trace, f"""
             SELECT thread.name AS tname, process.name AS pn,
@@ -541,7 +606,7 @@ class CtraceAnalyzer:
                    CAST(AVG(sched.dur)/1000 AS INTEGER) AS avg_wait_us,
                    CAST(COUNT(*) AS INTEGER) AS wait_cnt
             FROM sched_slice AS sched JOIN thread USING(utid) JOIN process USING(upid)
-            WHERE sched.end_state='R' AND sched.dur>1000 AND {c_clause} AND {tw.replace('sched.','sched.')}
+            WHERE sched.end_state='R' AND sched.dur>1000 AND process.name GLOB 'C-*' AND {tw.replace('sched.','sched.')}
             GROUP BY thread.name ORDER BY max_wait_us DESC
         """)
         self.report["sched_latency"] = latency
@@ -1001,10 +1066,16 @@ def generate_html_report(report: dict, output_path: str):
     STATE_LABELS = json.dumps([r.get("state", "?") for r in cpu.get("state_breakdown", [])])
     STATE_DATA = json.dumps([safe_int(r.get("cpu_ms")) for r in cpu.get("state_breakdown", [])])
 
-    # ── C-* Top CPU ──
-    C_CPU_DATA = json.dumps([safe_int(p.get("cpu_ms")) for p in cpu.get("top_c_processes", [])])
-    C_CPU_LABELS = json.dumps([_h(p.get("pn")) for p in cpu.get("top_c_processes", [])])
-    C_CPU_SLICES = json.dumps([safe_int(p.get("avg_slice_ns")) // 1000 if p.get("avg_slice_ns") else 0 for p in cpu.get("top_c_processes", [])])
+    # ── C-* Top CPU 时间序列 ──
+    c_cpu_times = cpu.get("c_cpu_times", [])
+    c_cpu_series = cpu.get("c_cpu_series", {})
+    # 只显示top 8进程的曲线
+    top8_procs = [p.get("pn") for p in cpu.get("top_c_processes", [])[:8]]
+    C_CPU_TS_LABELS = json.dumps(c_cpu_times)
+    C_CPU_TS_DATASETS = json.dumps([
+        {"label": pn, "data": c_cpu_series.get(pn, [])}
+        for pn in top8_procs if pn in c_cpu_series
+    ])
 
     C_CPU_ROWS = ""
     for i, p in enumerate(cpu.get("top_c_processes", []), 1):
@@ -1043,9 +1114,12 @@ def generate_html_report(report: dict, output_path: str):
     LAT_MAX = json.dumps([safe_int(r.get("max_wait_us")) for r in lat[:15]])
     LAT_AVG = json.dumps([safe_int(r.get("avg_wait_us")) for r in lat[:15]])
 
-    # ── chery.slice 按进程 Chart 数据 ──
+    # ── chery.slice 时间序列数据 ──
+    slice_ts = cs.get("slice_timeseries", {})
+    SLICE_TS_DATA = json.dumps(slice_ts)
+
+    # ── chery.slice 按进程聚合统计(表格用) ──
     slices_by_proc = cs.get("slices_by_proc", [])
-    # 按进程分组
     slice_proc_map = {}
     for sp in slices_by_proc:
         pn = sp.get("pname", "?")
@@ -1116,6 +1190,22 @@ def generate_html_report(report: dict, output_path: str):
             </div>'''
             if i < len(steps) - 1:
                 chain_html += '<div style="width:24px;height:2px;background:#cbd5e1;margin:20px 0 0 0;flex-shrink:0;"></div>'
+        # 绘制最后一个目标节点
+        if steps:
+            last = steps[-1]
+            last_proc = last.get("in_proc", "?")
+            if last_proc not in proc_colors:
+                proc_colors[last_proc] = color_palette[proc_idx % len(color_palette)]
+                proc_idx += 1
+                legend_items += f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{proc_colors[last_proc]};margin:0 4px 0 12px;"></span>{last_proc}'
+            last_dot = proc_colors.get(last_proc, "#94a3b8")
+            last_dur = _h(last.get("in_dur_us"), "0")
+            chain_html += f'''
+            <div style="display:flex;flex-direction:column;align-items:center;min-width:70px;position:relative;">
+                <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">end</div>
+                <div style="width:14px;height:14px;border-radius:50%;background:{last_dot};border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.2);" title="{_h(last.get("in_name"))}"></div>
+                <div style="font-size:9px;color:#475569;margin-top:4px;text-align:center;max-width:80px;word-break:break-all;line-height:1.2;">{_h(last.get("in_name"))[:18]}</div>
+            </div>'''
         chain_html += '</div>'
 
         # Step details table
@@ -1136,8 +1226,14 @@ def generate_html_report(report: dict, output_path: str):
         else "当前 trace 中未捕获到全局计数器数值（snapshot 模式）"
     )
 
+    # ── Flat Counters 时间序列数据 ──
+    FC_TS = json.dumps(cc.get("fc_timeseries", {}))
+
     # ── Flat Counters Chart 数据 ──
     FC_DATA = json.dumps([{"name": _h(pct.get("counter_name")), "samples": safe_int(pct.get("samples")), "avg": safe_float(pct.get("avg_val")), "max": safe_float(pct.get("max_val"))} for pct in cc.get("flat_counters", [])])
+
+    # ── Perf 采样分布 Chart 数据 ──
+    PERF_DIST_DATA = json.dumps([{"name": _h(r.get("pn")), "samples": safe_int(r.get("samples"))} for r in perf.get("samples_by_process", [])[:15]])
 
     # ── Per-Process Counter Tracks ──
     PCOUNTER_ROWS = ""
@@ -1263,7 +1359,8 @@ tr:hover { background:#f8fafc; }
 </div>
 
 <div class="section">
-  <h2>C-* 进程 CPU 排名（单击隔离）</h2>
+  <h2>C-* 进程 CPU 随时间变化（单击图例隔离进程）</h2>
+  <p style="font-size:12px;color:#64748b;margin-bottom:8px;">显示各进程在CPU上的执行时间(ms)随时间的变化</p>
   <div style="height:300px;"><canvas id="cpuRankChart"></canvas></div>
   <details style="margin-top:8px;"><summary style="cursor:pointer;font-size:13px;color:#64748b;">查看数据表</summary>
   <table><thead><tr><th>#</th><th>进程名</th><th>CPU(ms)</th><th>调度次数</th><th>平均时间片</th></tr></thead>
@@ -1271,14 +1368,14 @@ tr:hover { background:#f8fafc; }
 </div>
 
 <div class="section">
-  <h2>chery.slice 耗时（单击隔离）</h2>
-  <div style="height:250px;"><canvas id="sliceChart"></canvas></div>
+  <h2>chery.slice 耗时随时间变化（单击图例隔离单条曲线）</h2>
+  <div style="height:280px;"><canvas id="sliceChart"></canvas></div>
   <table><thead><tr><th>进程</th><th>事件名</th><th>次数</th><th>平均(μs)</th><th>最大(μs)</th></tr></thead>
   <tbody>{SLICE_BY_PROC}</tbody></table>
 </div>
 
 <div class="section">
-  <h2>调度延迟 - C-* 线程（单击隔离）</h2>
+  <h2>调度延迟 - C-* 线程（单击柱体隔离）</h2>
   <div style="height:280px;"><canvas id="latChart"></canvas></div>
   <details style="margin-top:8px;"><summary style="cursor:pointer;font-size:13px;color:#64748b;">查看数据表</summary>
   <table><thead><tr><th>线程</th><th>进程</th><th>最大等待</th><th>平均等待</th><th>次数</th></tr></thead>
@@ -1301,7 +1398,7 @@ tr:hover { background:#f8fafc; }
 </div>
 
 <div class="section">
-  <h2>进程内计数器 (chery.counter, 单击隔离)</h2>
+  <h2>进程内计数器随时间变化（单击图例隔离）</h2>
   <div style="height:250px;"><canvas id="fcChart"></canvas></div>
   <details style="margin-top:8px;"><summary style="cursor:pointer;font-size:13px;color:#64748b;">查看数据表</summary>
   <table><thead><tr><th>进程</th><th>计数器名</th><th>采样数</th><th>平均值</th><th>最大值</th></tr></thead>
@@ -1326,8 +1423,10 @@ tr:hover { background:#f8fafc; }
     </div>
     <div>
       <h3 style="font-size:14px;margin-bottom:8px;">采样按进程分布</h3>
+      <div style="height:200px;"><canvas id="perfDistChart"></canvas></div>
+      <details style="margin-top:8px;"><summary style="cursor:pointer;font-size:12px;color:#64748b;">查看数据表</summary>
       <table><thead><tr><th>进程</th><th>采样数</th></tr></thead>
-      <tbody>{PERF_DIST_ROWS}</tbody></table>
+      <tbody>{PERF_DIST_ROWS}</tbody></table></details>
     </div>
   </div>
 </div>
@@ -1339,6 +1438,7 @@ tr:hover { background:#f8fafc; }
 
 </div>
 <script>
+// CPU 时间序列柱状图
 new Chart(document.getElementById("cpuChart"), {type:"bar", data:{
 labels:{CPU_LABELS},
 datasets:[
@@ -1348,63 +1448,59 @@ datasets:[
 options:{responsive:true, maintainAspectRatio:false, scales:{x:{grid:{display:false}}, y:{beginAtZero:true, title:{display:true, text:"ms/秒"}}}}
 });
 
+// 调度状态分解饼图
 new Chart(document.getElementById("stateChart"), {type:"doughnut", data:{
 labels:{STATE_LABELS},
 datasets:[{data:{STATE_DATA}, backgroundColor:["#3b82f6","#f59e0b","#ef4444","#10b981","#8b5cf6"], borderWidth:0}]
 }, options:{responsive:true, maintainAspectRatio:false, plugins:{legend:{position:"bottom"}}}});
 
-// C-* CPU 交互式曲线 (单击隔离)
+// C-* 进程CPU随时间变化曲线 (单击进程名隔离)
 (function(){
-var ctx = document.getElementById("cpuRankChart").getContext("2d");
-var labels = {C_CPU_LABELS};
-var cpuData = {C_CPU_DATA};
-var sliceData = {C_CPU_SLICES};
-new Chart(ctx, {type:"line", data:{
-labels: labels,
-datasets: [{
-label:"CPU (ms)", data:cpuData, borderColor:"#3b82f6", backgroundColor:"rgba(59,130,246,0.1)",
-fill:true, tension:0.3, pointRadius:4, pointHoverRadius:6
-},{
-label:"时间片(us)", data:sliceData, borderColor:"#f59e0b", backgroundColor:"rgba(245,158,11,0.1)",
-fill:true, tension:0.3, pointRadius:3, pointHoverRadius:5, yAxisID:"y1"
-}]
-},
-options:{
-responsive:true, maintainAspectRatio:false,
-onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var ds=el[0].datasetIndex;var i=el[0]._index;var meta=this.getDatasetMeta(ds);meta.data[i].hidden=!meta.data[i].hidden;this.update();}},
-scales:{y:{beginAtZero:true,position:"left",title:{display:true,text:"CPU(ms)"}},y1:{beginAtZero:true,position:"right",grid:{drawOnChartArea:false},title:{display:true,text:"时间片(us)"}}}
-}
+var labels = {C_CPU_TS_LABELS};
+var datasets_raw = {C_CPU_TS_DATASETS};
+var colors = ["#3b82f6","#ef4444","#10b981","#f59e0b","#8b5cf6","#ec4899","#06b6d4","#84cc16"];
+var datasets = datasets_raw.map(function(d,i){
+var c = colors[i % colors.length];
+return {label:d.label, data:d.data, borderColor:c, backgroundColor:c+"22", fill:true, tension:0.3, pointRadius:3, pointHoverRadius:5};
+});
+new Chart(document.getElementById("cpuRankChart"), {type:"line", data:{labels:labels, datasets:datasets},
+options:{responsive:true, maintainAspectRatio:false,
+onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var ds=el[0].datasetIndex;var meta=this.getDatasetMeta(ds);meta.hidden=!meta.hidden;this.update();}},
+scales:{y:{beginAtZero:true,title:{display:true,text:"CPU时间(ms)"}},x:{grid:{display:false}}},
+plugins:{legend:{onClick:function(e,li){var idx=li.datasetIndex;var meta=this.chart.getDatasetMeta(idx);meta.hidden=!meta.hidden;this.chart.update();}}},
+title:{display:true,text:"CPU执行时间(ms)"}}
 });
 })();
 
-// chery.slice 耗时 (单击隔离)
+// chery.slice 随时间变化曲线 (单击slcie隔离)
 (function(){
-var sliceData = {SLICE_CHART_DATA};
+var sliceTs = {SLICE_TS_DATA};
 var colors = ["#3b82f6","#ef4444","#10b981","#f59e0b","#8b5cf6"];
-var procIdx = 0;
-var datasets = [];
-for(var proc in sliceData) {
-var items = sliceData[proc];
-var c = colors[procIdx % colors.length];
-datasets.push({label: proc, data: items.map(function(s){return s.avg_us}),
-borderColor:c, backgroundColor:c+"22", fill:true, tension:0.3,
-pointRadius:3, pointHoverRadius:5});
-procIdx++; if(procIdx>3) break;
+var procIdx=0;
+var datasets=[];
+for(var proc in sliceTs) {
+if(procIdx>1) break;
+var events = sliceTs[proc];
+if(!events||!events.length) continue;
+var c = colors[procIdx%colors.length];
+var labels = [...new Set(events.map(function(e){return e.name}))];
+var byName={}; events.forEach(function(e){if(!byName[e.name])byName[e.name]=[];byName[e.name].push({x:e.time_s,y:e.dur_us});});
+for(var nm in byName){
+datasets.push({label:nm, data:byName[nm].sort(function(a,b){return a.x-b.x}), borderColor:c, backgroundColor:c+"22", fill:false, showLine:true, tension:0.2, pointRadius:2, pointHoverRadius:4});
 }
-var firstProc = Object.values(sliceData)[0];
-if (firstProc && datasets.length > 0) {
-new Chart(document.getElementById("sliceChart"), {type:"line", data:{
-labels: firstProc.map(function(s){return s.name}),
-datasets: datasets
-},
+procIdx++;
+}
+if(datasets.length){
+new Chart(document.getElementById("sliceChart"), {type:"scatter", data:{datasets:datasets},
 options:{responsive:true, maintainAspectRatio:false,
-onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var ds=el[0].datasetIndex;var meta=this.getDatasetMeta(ds);meta.data[el[0]._index].hidden=!meta.data[el[0]._index].hidden;this.update();}},
-scales:{y:{beginAtZero:true,title:{display:true,text:"耗时(us)"}}}
-}});
+onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var ds=el[0].datasetIndex;var meta=this.getDatasetMeta(ds);meta.hidden=!meta.hidden;this.update();}},
+scales:{x:{type:"linear",title:{display:true,text:"时间(s)"}},y:{beginAtZero:true,title:{display:true,text:"耗时(us)"}}},
+plugins:{legend:{onClick:function(e,li){var idx=li.datasetIndex;var meta=this.chart.getDatasetMeta(idx);meta.hidden=!meta.hidden;this.chart.update();}}}}
+});
 }
 })();
 
-// 调度延迟 (单击隔离)
+// 调度延迟柱状图 (单击隔离)
 (function(){
 new Chart(document.getElementById("latChart"), {type:"bar", data:{
 labels:{LAT_NAMES},
@@ -1418,19 +1514,39 @@ scales:{y:{beginAtZero:true,title:{display:true,text:"延迟(us)"}},x:{grid:{dis
 }});
 })();
 
-// 进程内计数器 (单击隔离)
+// 进程内计数器随时间变化 (单击隔离)
 (function(){
-var fcData = {FC_DATA};
-if(fcData.length > 0) {
-new Chart(document.getElementById("fcChart"), {type:"bar", data:{
-labels: fcData.map(function(d){return d.name}),
-datasets: [
-{label:"平均值", data: fcData.map(function(d){return d.avg}), backgroundColor:"#3b82f6", barPercentage:.6},
-{label:"最大值", data: fcData.map(function(d){return d.max}), backgroundColor:"#f59e0b", barPercentage:.6}
-]},
+var fcTs = {FC_TS};
+var colors = ["#3b82f6","#ef4444","#10b981","#f59e0b","#8b5cf6","#06b6d4"];
+var ci=0; var datasets=[];
+for(var cn in fcTs){
+var pts = fcTs[cn];
+if(!pts||!pts.length) continue;
+var c = colors[ci%colors.length];
+datasets.push({label:cn, data:pts.map(function(p){return {x:p.time_s, y:p.value}}).sort(function(a,b){return a.x-b.x}), borderColor:c, backgroundColor:c+"22", fill:false, showLine:true, tension:0.3, pointRadius:3, pointHoverRadius:5});
+ci++;
+}
+if(datasets.length){
+new Chart(document.getElementById("fcChart"), {type:"scatter", data:{datasets:datasets},
 options:{responsive:true, maintainAspectRatio:false,
-onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var i=el[0]._index;var ds=el[0].datasetIndex;var meta=this.getDatasetMeta(ds);meta.data[i].hidden=!meta.data[i].hidden;this.update();}},
-scales:{y:{beginAtZero:true,title:{display:true,text:"值"}}}
+onClick: function(e){var el=this.getElementAtEvent(e);if(el.length){var ds=el[0].datasetIndex;var meta=this.getDatasetMeta(ds);meta.hidden=!meta.hidden;this.update();}},
+scales:{x:{type:"linear",title:{display:true,text:"时间(s)"}},y:{beginAtZero:true,title:{display:true,text:"值"}}},
+plugins:{legend:{onClick:function(e,li){var idx=li.datasetIndex;var meta=this.chart.getDatasetMeta(idx);meta.hidden=!meta.hidden;this.chart.update();}}}}
+});
+}
+})();
+
+// Perf 采样按进程分布柱状图
+(function(){
+var distData = {PERF_DIST_DATA};
+if(distData.length){
+new Chart(document.getElementById("perfDistChart"), {type:"bar", data:{
+labels: distData.map(function(d){return d.name}),
+datasets:[{label:"采样数", data:distData.map(function(d){return d.samples}), backgroundColor:"#8b5cf6", barPercentage:.6}]
+},
+options:{responsive:true, maintainAspectRatio:false,
+scales:{y:{beginAtZero:true,title:{display:true,text:"采样数"}},x:{grid:{display:false}}},
+plugins:{legend:{display:false}}
 }});
 }
 })();
@@ -1451,10 +1567,11 @@ scales:{y:{beginAtZero:true,title:{display:true,text:"值"}}}
         issue_items=issue_items, ok_items=ok_items,
         CPU_LABELS=CPU_LABELS, BUSY_DATA=BUSY_DATA, IDLE_DATA=IDLE_DATA,
         STATE_LABELS=STATE_LABELS, STATE_DATA=STATE_DATA,
-        C_CPU_ROWS=C_CPU_ROWS, C_CPU_DATA=C_CPU_DATA, C_CPU_LABELS=C_CPU_LABELS, C_CPU_SLICES=C_CPU_SLICES,
-        SLICE_BY_PROC=SLICE_BY_PROC, SLICE_CHART_DATA=SLICE_CHART_DATA,
+        C_CPU_ROWS=C_CPU_ROWS, C_CPU_TS_LABELS=C_CPU_TS_LABELS, C_CPU_TS_DATASETS=C_CPU_TS_DATASETS,
+        SLICE_BY_PROC=SLICE_BY_PROC, SLICE_CHART_DATA=SLICE_CHART_DATA, SLICE_TS_DATA=SLICE_TS_DATA,
         LAT_ROWS=LAT_ROWS, LAT_NAMES=LAT_NAMES, LAT_MAX=LAT_MAX, LAT_AVG=LAT_AVG,
-        PCOUNTER_ROWS=PCOUNTER_ROWS, FC_DATA=FC_DATA, CTR_ROWS=CTR_ROWS,
+        PCOUNTER_ROWS=PCOUNTER_ROWS, FC_DATA=FC_DATA, FC_TS=FC_TS, CTR_ROWS=CTR_ROWS,
+        PERF_DIST_DATA=PERF_DIST_DATA,
         FLOW_CHAIN_DIAGRAM=FLOW_CHAIN_DIAGRAM,
         FLOW_CHAINS_COUNT=FLOW_CHAINS_COUNT,
         FLOW_PS_COUNT=FLOW_PS_COUNT, FLOW_GLOBAL_COUNT=FLOW_GLOBAL_COUNT,
@@ -1479,7 +1596,6 @@ def main():
     parser = argparse.ArgumentParser(description="Perfetto ctrace 性能分析引擎 v2")
     parser.add_argument("trace", help=".ctrace 文件路径")
     parser.add_argument("--output", "-o", help="输出报告路径（默认: 与 trace 同目录同名的 .html）")
-    parser.add_argument("--process", "-p", help="只分析指定进程")
     parser.add_argument("--json", action="store_true", help="同时输出 JSON 到 stdout")
     args = parser.parse_args()
 
@@ -1490,7 +1606,7 @@ def main():
         print(f"error: trace not readable: {args.trace}", file=sys.stderr)
         sys.exit(1)
 
-    analyzer = CtraceAnalyzer(args.trace, process_filter=args.process)
+    analyzer = CtraceAnalyzer(args.trace)
     report = analyzer.run()
 
     # 输出 HTML 报告（默认与 ctrace 同目录）
