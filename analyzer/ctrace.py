@@ -59,7 +59,7 @@ def main():
     parser.add_argument("paths", nargs="+", help="trace 文件路径或目录")
     parser.add_argument("-o", "--output", help="输出目录（批量模式）或文件路径（单文件模式）")
     parser.add_argument("--json", action="store_true", help="同时输出 JSON")
-    parser.add_argument("-j", type=int, default=0, help="并行任务数（默认: CPU 核数，批量时自动并行）")
+    parser.add_argument("-j", type=int, default=0, help="并行任务数（默认: 4，批量时自动并行）")
     args = parser.parse_args()
 
     traces = find_traces(args.paths)
@@ -80,7 +80,7 @@ def main():
         sys.exit(0 if ok else 1)
 
     # ── 批量模式（自动并行） ──
-    max_workers = args.j or os.cpu_count() or 4
+    max_workers = args.j or 4
     out_dir = args.output or os.path.dirname(traces[0])
     if args.output:
         os.makedirs(args.output, exist_ok=True)
