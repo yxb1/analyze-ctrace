@@ -1166,8 +1166,8 @@ def generate_html_report(report: dict, output_path: str):
         chain_html = '<div style="margin-bottom:20px;padding:20px;background:linear-gradient(135deg,#ffffff,#f8fafc);border-radius:12px;border:1px solid #e2e8f0;box-shadow:0 2px 8px rgba(0,0,0,.06);">'
         chain_html += f'<div style="font-size:13px;font-weight:600;color:#334155;margin-bottom:12px;padding-bottom:8px;border-bottom:2px solid #e2e8f0;">Flow 模式 ({len(steps)} 步)</div>'
 
-        # Dot-line diagram
-        chain_html += '<div style="display:flex;align-items:center;gap:0;overflow-x:auto;padding:8px 0;">'
+        # Dot-line diagram: 两行布局（第一行点+线，第二行名字）
+        nodes = []
         for i, step in enumerate(steps):
             out_proc = step.get("out_proc", "?")
             in_proc = step.get("in_proc", "?")
@@ -1176,21 +1176,8 @@ def generate_html_report(report: dict, output_path: str):
                     proc_colors[p] = color_palette[proc_idx % len(color_palette)]
                     proc_idx += 1
                     legend_items += f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{proc_colors[p]};margin:0 4px 0 12px;"></span>{p}'
-
             dot_color = proc_colors.get(out_proc, "#94a3b8")
-            lat = _h(step.get("latency_us"), "0")
-            out_dur = _h(step.get("out_dur_us"), "0")
-            in_dur = _h(step.get("in_dur_us"), "0")
-
-            chain_html += f'''
-            <div style="display:flex;flex-direction:column;align-items:center;min-width:70px;position:relative;">
-                <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">{lat}μs</div>
-                <div style="width:18px;height:18px;border-radius:50%;background:{dot_color};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.15),0 0 0 4px {dot_color}33;" title="{_h(step.get("out_name"))}"></div>
-                <div style="font-size:10px;font-weight:500;color:#1e293b;margin-top:6px;text-align:center;max-width:90px;word-break:break-all;line-height:1.3;">{_h(step.get("out_name"))[:18]}</div>
-            </div>'''
-            if i < len(steps) - 1:
-                chain_html += '<div style="width:32px;height:3px;background:linear-gradient(90deg,#cbd5e1,#94a3b8);margin:22px 0 0 0;flex-shrink:0;border-radius:2px;"></div>'
-        # 绘制最后一个目标节点
+            nodes.append({"name": _h(step.get("out_name"))[:14], "full": _h(step.get("out_name")), "lat": _h(step.get("latency_us"), "0"), "color": dot_color})
         if steps:
             last = steps[-1]
             last_proc = last.get("in_proc", "?")
@@ -1198,15 +1185,26 @@ def generate_html_report(report: dict, output_path: str):
                 proc_colors[last_proc] = color_palette[proc_idx % len(color_palette)]
                 proc_idx += 1
                 legend_items += f'<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:{proc_colors[last_proc]};margin:0 4px 0 12px;"></span>{last_proc}'
-            last_dot = proc_colors.get(last_proc, "#94a3b8")
-            last_dur = _h(last.get("in_dur_us"), "0")
-            chain_html += f'''
-            <div style="display:flex;flex-direction:column;align-items:center;width:90px;flex-shrink:0;position:relative;">
-                <div style="font-size:10px;font-weight:600;color:#64748b;margin-bottom:4px;background:#f1f5f9;padding:1px 6px;border-radius:4px;">END</div>
-                <div style="width:18px;height:18px;border-radius:50%;background:{last_dot};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.15),0 0 0 4px {last_dot}33;" title="{_h(last.get("in_name"))}"></div>
-                <div style="font-size:10px;font-weight:500;color:#1e293b;margin-top:6px;text-align:center;width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.3;" title="{_h(last.get("in_name"))}">{_h(last.get("in_name"))[:14]}</div>
-            </div>'''
+            nodes.append({"name": _h(last.get("in_name"))[:14], "full": _h(last.get("in_name")), "lat": "END", "color": proc_colors.get(last_proc, "#94a3b8")})
+
+        # 第一行: 点 + 连线
+        chain_html += '<div style="overflow-x:auto;padding:4px 0;"><div style="display:flex;align-items:center;">'
+        for idx, nd in enumerate(nodes):
+            chain_html += f'<div style="display:flex;flex-direction:column;align-items:center;width:90px;flex-shrink:0;">'
+            chain_html += f'<div style="width:18px;height:18px;border-radius:50%;background:{nd["color"]};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.15),0 0 0 4px {nd["color"]}33;" title="{nd["full"]}"></div>'
+            chain_html += f'<div style="font-size:10px;font-weight:600;color:#6366f1;margin-top:4px;white-space:nowrap;background:#eef2ff;padding:0 6px;border-radius:4px;">{nd["lat"]}</div>'
+            chain_html += '</div>'
+            if idx < len(nodes) - 1:
+                chain_html += '<div style="width:32px;height:3px;background:linear-gradient(90deg,#cbd5e1,#94a3b8);flex-shrink:0;border-radius:2px;"></div>'
         chain_html += '</div>'
+
+        # 第二行: 名字标签
+        chain_html += '<div style="display:flex;padding:2px 0 4px;">'
+        for idx, nd in enumerate(nodes):
+            chain_html += f'<div style="width:90px;flex-shrink:0;text-align:center;"><div style="font-size:10px;font-weight:500;color:#1e293b;padding:0 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="{nd["full"]}">{nd["name"]}</div></div>'
+            if idx < len(nodes) - 1:
+                chain_html += '<div style="width:32px;flex-shrink:0;"></div>'
+        chain_html += '</div></div>'
 
         # Step details table
         chain_html += '<table style="font-size:12px;margin-top:12px;border-collapse:collapse;width:100%;"><thead><tr style="background:#f1f5f9;"><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">#</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">→ 目标事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源耗时(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">目标耗时(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">延迟(μs)</th></tr></thead><tbody>'
