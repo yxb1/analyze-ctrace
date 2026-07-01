@@ -1201,10 +1201,10 @@ def generate_html_report(report: dict, output_path: str):
             last_dot = proc_colors.get(last_proc, "#94a3b8")
             last_dur = _h(last.get("in_dur_us"), "0")
             chain_html += f'''
-            <div style="display:flex;flex-direction:column;align-items:center;min-width:70px;position:relative;">
-                <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">end</div>
-                <div style="width:14px;height:14px;border-radius:50%;background:{last_dot};border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.2);" title="{_h(last.get("in_name"))}"></div>
-                <div style="font-size:10px;font-weight:500;color:#1e293b;margin-top:6px;text-align:center;max-width:90px;word-break:break-all;line-height:1.3;">{_h(last.get("in_name"))[:18]}</div>
+            <div style="display:flex;flex-direction:column;align-items:center;width:90px;flex-shrink:0;position:relative;">
+                <div style="font-size:10px;font-weight:600;color:#64748b;margin-bottom:4px;background:#f1f5f9;padding:1px 6px;border-radius:4px;">END</div>
+                <div style="width:18px;height:18px;border-radius:50%;background:{last_dot};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.15),0 0 0 4px {last_dot}33;" title="{_h(last.get("in_name"))}"></div>
+                <div style="font-size:10px;font-weight:500;color:#1e293b;margin-top:6px;text-align:center;width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.3;" title="{_h(last.get("in_name"))}">{_h(last.get("in_name"))[:14]}</div>
             </div>'''
         chain_html += '</div>'
 
