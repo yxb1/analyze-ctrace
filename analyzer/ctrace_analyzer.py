@@ -1607,13 +1607,6 @@ def main():
     analyzer = CtraceAnalyzer(args.trace)
     report = analyzer.run()
 
-    # 清理同级目录下旧 HTML 报告
-    trace_dir = os.path.dirname(os.path.abspath(args.trace))
-    for f in os.listdir(trace_dir):
-        if f.endswith(".html"):
-            fpath = os.path.join(trace_dir, f)
-            os.remove(fpath)
-
     # 输出 HTML 报告（默认与 ctrace 同目录）
     if args.output:
         html_path = args.output

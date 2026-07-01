@@ -98,6 +98,11 @@ def main():
     if args.output:
         os.makedirs(args.output, exist_ok=True)
 
+    # 批量开始前清理一次旧报告，避免并行子进程互相干扰
+    for f in os.listdir(out_dir):
+        if f.endswith(".html"):
+            os.remove(os.path.join(out_dir, f))
+
     print(f"[ctrace] 批量分析 {len(traces)} 个文件, 并行 {max_workers} 进程", file=sys.stderr)
     print(file=sys.stderr)
 
