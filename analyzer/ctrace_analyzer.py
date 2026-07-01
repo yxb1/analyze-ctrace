@@ -1205,7 +1205,6 @@ def generate_html_report(report: dict, output_path: str):
             if idx < len(nodes) - 1:
                 chain_html += '<div style="width:32px;flex-shrink:0;"></div>'
         chain_html += '</div></div>'
-'
 
         # Step details table
         chain_html += '<table style="font-size:12px;margin-top:12px;border-collapse:collapse;width:100%;"><thead><tr style="background:#f1f5f9;"><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">#</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">→ 目标事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源耗时(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">目标耗时(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">延迟(μs)</th></tr></thead><tbody>'
@@ -1596,7 +1595,6 @@ def main():
     parser.add_argument("trace", help=".ctrace 文件路径")
     parser.add_argument("--output", "-o", help="输出报告路径（默认: 与 trace 同目录同名的 .html）")
     parser.add_argument("--json", action="store_true", help="同时输出 JSON 到 stdout")
-    parser.add_argument("--clean", "-c", action="store_true", help="生成前清理同级目录下已有的 HTML 报告文件")
     args = parser.parse_args()
 
     if not os.path.exists(args.trace):
@@ -1609,14 +1607,12 @@ def main():
     analyzer = CtraceAnalyzer(args.trace)
     report = analyzer.run()
 
-    # 生成前清理同级目录下已有的 HTML 报告
-    if args.clean:
-        trace_dir = os.path.dirname(os.path.abspath(args.trace))
-        for f in os.listdir(trace_dir):
-            if f.endswith("_report.html"):
-                fpath = os.path.join(trace_dir, f)
-                os.remove(fpath)
-                print(f"[ctrace_analyzer] 清理: {f}", file=sys.stderr)
+    # 清理同级目录下旧 HTML 报告
+    trace_dir = os.path.dirname(os.path.abspath(args.trace))
+    for f in os.listdir(trace_dir):
+        if f.endswith(".html"):
+            fpath = os.path.join(trace_dir, f)
+            os.remove(fpath)
 
     # 输出 HTML 报告（默认与 ctrace 同目录）
     if args.output:

@@ -44,15 +44,13 @@ def find_traces(paths):
     return sorted(set(traces))
 
 
-def analyze_one(trace, output=None, json_mode=False, clean=False):
+def analyze_one(trace, output=None, json_mode=False):
     """分析单个 trace 文件（子进程执行）"""
     cmd = [sys.executable, ANALYZER, trace]
     if output:
         cmd += ["-o", output]
     if json_mode:
         cmd += ["--json"]
-    if clean:
-        cmd += ["--clean"]
     # 捕获 stderr 用于调试
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
@@ -71,7 +69,6 @@ def main():
     parser.add_argument("paths", nargs="+", help="trace 文件路径或目录")
     parser.add_argument("-o", "--output", help="输出目录（批量模式）或文件路径（单文件模式）")
     parser.add_argument("--json", action="store_true", help="同时输出 JSON")
-    parser.add_argument("--clean", "-c", action="store_true", help="生成前清理同级目录下已有的 HTML 报告")
     parser.add_argument("-j", type=int, default=0, help="并行任务数（默认: 4，批量时自动并行）")
     args = parser.parse_args()
 
@@ -91,7 +88,7 @@ def main():
                 base = os.path.splitext(trace)[0]
             out = f"{base}_report.html"
         print(f"[ctrace] 分析: {os.path.basename(trace)}", file=sys.stderr)
-        ok, _ = analyze_one(trace, out, args.json, args.clean)
+        ok, _ = analyze_one(trace, out, args.json)
         print(f"[ctrace] {'✅' if ok else '❌'} 完成: {out}", file=sys.stderr)
         sys.exit(0 if ok else 1)
 
@@ -123,8 +120,6 @@ def main():
         cmd = [sys.executable, ANALYZER, t, "-o", out]
         if args.json:
             cmd.append("--json")
-        if args.clean:
-            cmd.append("--clean")
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         procs[p] = (t, out)
         running += 1
@@ -155,8 +150,6 @@ def main():
                     cmd2 = [sys.executable, ANALYZER, t2, "-o", out2]
                     if args.json:
                         cmd2.append("--json")
-                    if args.clean:
-                        cmd2.append("--clean")
                     p2 = subprocess.Popen(cmd2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     procs[p2] = (t2, out2)
                 except StopIteration:
