@@ -1,0 +1,4 @@
+# analyze-ctrace 依赖
+# trace_processor_shell 需要单独下载:
+# curl -LO https://get.perfetto.dev/trace_processor_shell
+# chmod +x trace_processor_shell && sudo mv trace_processor_shell /usr/local/bin/
