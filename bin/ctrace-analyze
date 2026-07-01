@@ -5,7 +5,7 @@ set -euo pipefail
 # ctrace-analyze — 独立 CLI 包装，不依赖 Claude Code
 # ═══════════════════════════════════════════════════════════════════════════════
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 ANALYZER="${SCRIPT_DIR}/ctrace_analyzer.py"
 TPS=""
 
@@ -65,8 +65,9 @@ if [ ! -f "$TRACE" ]; then
     exit 1
 fi
 
-if [ ! -x "$ANALYZER" ]; then
+if [ ! -f "$ANALYZER" ]; then
     echo "error: 分析引擎未找到: $ANALYZER" >&2
+    echo "提示: 请确保在仓库根目录运行，或通过 install.sh 安装" >&2
     exit 1
 fi
 
