@@ -30,8 +30,13 @@ def find_traces(paths):
         if os.path.isdir(p):
             for root, _, files in os.walk(p):
                 for f in files:
-                    if f.endswith(".ctrace") or ".ctrace." in f:
-                        traces.append(os.path.join(root, f))
+                    if f.endswith("_report.html"):
+                        continue  # 跳过旧报告文件
+                    if f.endswith(".ctrace") or re.search(r'\.ctrace\.\d+$', f):
+                        fpath = os.path.join(root, f)
+                        if os.path.getsize(fpath) == 0:
+                            continue  # 跳过 0 字节的元数据占位文件
+                        traces.append(fpath)
         elif os.path.isfile(p):
             traces.append(p)
         else:
@@ -48,8 +53,12 @@ def analyze_one(trace, output=None, json_mode=False, clean=False):
         cmd += ["--json"]
     if clean:
         cmd += ["--clean"]
-    # 静默模式: 只返回状态码
+    # 捕获 stderr 用于调试
     result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        err = result.stderr.strip()[:200]
+        if err:
+            print(f"  ⚠️  {os.path.basename(trace)}: {err}", file=sys.stderr)
     return result.returncode == 0, os.path.basename(trace)
 
 
