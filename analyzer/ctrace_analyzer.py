@@ -1064,7 +1064,8 @@ def generate_html_report(report: dict, output_path: str):
     IDLE_DATA = json.dumps([safe_int(r.get("idle_ms")) for r in per_sec])
 
     # ── 状态分解 ──
-    STATE_LABELS = json.dumps([r.get("state", "?") for r in cpu.get("state_breakdown", [])])
+    _STATE_DESC = {"S": "休眠(主动让出)", "R": "被抢占(CPU竞争)", "R+": "高优抢占", "D": "I/O等待", "I": "空闲", "Z": "僵尸", "X": "已退出"}
+    STATE_LABELS = json.dumps([_STATE_DESC.get(r.get("state","?"), r.get("state","?")) for r in cpu.get("state_breakdown", [])])
     STATE_DATA = json.dumps([safe_int(r.get("cpu_ms")) for r in cpu.get("state_breakdown", [])])
 
     # ── C-* Top CPU 时间序列 ──
