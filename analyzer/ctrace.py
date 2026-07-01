@@ -120,6 +120,7 @@ def main():
         cmd = [sys.executable, ANALYZER, t, "-o", out]
         if args.json:
             cmd.append("--json")
+        print(f"  ▶ {os.path.basename(t)}", file=sys.stderr)
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         procs[p] = (t, out)
         running += 1
@@ -147,6 +148,7 @@ def main():
                     else:
                         base2 = os.path.splitext(t2_name)[0]
                     out2 = os.path.join(out_dir, f"{base2}_report.html")
+                    print(f"  ▶ {os.path.basename(t2)}", file=sys.stderr)
                     cmd2 = [sys.executable, ANALYZER, t2, "-o", out2]
                     if args.json:
                         cmd2.append("--json")
