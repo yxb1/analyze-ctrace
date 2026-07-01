@@ -9,6 +9,13 @@
 - 新增: Flow 链统计（3059 条链，ProcessScoped vs Global）
 - 优化: 所有分析限定在 ftrace 时间窗口，不分析无关时间段
 
+## v1.2.0 (2026-07-01)
+
+- 新增: `bin/ctrace-analyze` — 独立 CLI 包装，自动查找 trace_processor_shell
+- 新增: `bin/ctrace-batch` — 批量分析脚本，支持串行/并行模式
+- 新增: README 独立使用文档（不依赖 Claude Code 的方式）
+- 移除: `--process` CLI 参数
+
 ## v1.0.0 (2026-06-30)
 
 - 初始发布

@@ -1,0 +1,86 @@
+#!/bin/bash
+set -euo pipefail
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# ctrace-analyze — 独立 CLI 包装，不依赖 Claude Code
+# ═══════════════════════════════════════════════════════════════════════════════
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ANALYZER="${SCRIPT_DIR}/ctrace_analyzer.py"
+TPS=""
+
+# 查找 trace_processor_shell
+find_tps() {
+    local candidates=(
+        "/usr/local/bin/trace_processor_shell"
+        "/usr/bin/trace_processor_shell"
+        "$HOME/trace_processor_shell"
+        "./trace_processor_shell"
+    )
+    for c in "${candidates[@]}"; do
+        if [ -x "$c" ]; then
+            TPS="$c"
+            return 0
+        fi
+    done
+    # 在 PATH 中查找
+    TPS=$(command -v trace_processor_shell 2>/dev/null || true)
+    if [ -n "$TPS" ]; then
+        return 0
+    fi
+    return 1
+}
+
+show_help() {
+    cat <<EOF
+用法: ctrace-analyze <trace.ctrace> [选项]
+       ctrace-analyze <trace.ctrace> -o report.html
+       ctrace-analyze <trace.ctrace> --json
+
+分析 Perfetto .ctrace 性能追踪文件，生成 HTML 性能报告。
+
+选项:
+  -o, --output FILE   输出报告路径（默认: 与输入文件同目录）
+  --json              同时输出 JSON 到 stdout
+  --help              显示此帮助
+
+前置依赖:
+  trace_processor_shell — 从 https://get.perfetto.dev 下载
+  Python 3.8+
+EOF
+}
+
+# ── 主流程 ────────────────────────────────────────────────────────────────────
+
+if [ $# -eq 0 ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
+    show_help
+    exit 0
+fi
+
+TRACE="${1}"
+shift
+
+if [ ! -f "$TRACE" ]; then
+    echo "error: trace 文件不存在: $TRACE" >&2
+    exit 1
+fi
+
+if [ ! -x "$ANALYZER" ]; then
+    echo "error: 分析引擎未找到: $ANALYZER" >&2
+    exit 1
+fi
+
+if ! find_tps; then
+    echo "error: trace_processor_shell 未安装" >&2
+    echo "请下载: curl -LO https://get.perfetto.dev/trace_processor_shell && chmod +x trace_processor_shell" >&2
+    echo "然后: sudo mv trace_processor_shell /usr/local/bin/" >&2
+    exit 1
+fi
+
+export PATH="$(dirname "$TPS"):$PATH"
+
+echo "[ctrace-analyze] trace: $TRACE"
+echo "[ctrace-analyze] analyzer: $ANALYZER"
+echo ""
+
+python3 "$ANALYZER" "$TRACE" "$@"

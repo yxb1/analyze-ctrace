@@ -21,6 +21,13 @@ git clone https://github.com/yxb1/analyze-ctrace.git ~/.claude/skills/analyze-ct
 
 或在 Claude Code 中直接使用后自动识别。
 
+如果是独立使用（不依赖 Claude Code），将工具加入 PATH：
+
+```bash
+echo 'export PATH="$PATH:$HOME/.claude/skills/analyze-ctrace/bin"' >> ~/.bashrc
+source ~/.bashrc
+```
+
 ### 前置依赖
 
 - `trace_processor_shell`（Perfetto 分析工具）
@@ -30,32 +37,46 @@ git clone https://github.com/yxb1/analyze-ctrace.git ~/.claude/skills/analyze-ct
   sudo mv trace_processor_shell /usr/local/bin/
   ```
 - Python 3.8+
-- Git
 
 ## 🚀 使用方法
 
-### 在 Claude Code 中
+### 方式一：在 Claude Code 中使用（推荐）
 
 ```bash
 /analyze-ctrace /path/to/trace.ctrace
 /analyze-ctrace /path/to/trace.ctrace --deep
-/analyze-ctrace /path/to/trace.ctrace --process C-NODE_MODULE
 ```
 
-### 命令行直接运行
+### 方式二：独立命令行使用（不依赖 Claude）
 
 ```bash
-# 分析并生成 HTML 报告
-ctrace_analyzer /path/to/trace.ctrace
+# 使用包装脚本（自动查找 trace_processor_shell）
+ctrace-analyze /path/to/trace.ctrace
 
 # 指定输出路径
-ctrace_analyzer /path/to/trace.ctrace -o /tmp/report.html
+ctrace-analyze /path/to/trace.ctrace -o /tmp/report.html
 
 # 输出 JSON
-ctrace_analyzer /path/to/trace.ctrace --json > report.json
+ctrace-analyze /path/to/trace.ctrace --json
 
-# 过滤特定进程
-ctrace_analyzer /path/to/trace.ctrace --process C-NODE_MODULE
+# 直接调用分析引擎
+python3 ctrace_analyzer.py /path/to/trace.ctrace
+```
+
+### 方式三：批量分析
+
+```bash
+# 分析目录下所有 .ctrace 文件
+ctrace-batch /path/to/traces/
+
+# 输出到指定目录
+ctrace-batch /path/to/traces/ -o ~/reports/
+
+# 指定文件列表
+ctrace-batch trace1.ctrace trace2.ctrace trace3.ctrace
+
+# 并行分析（需要 GNU parallel）
+ctrace-batch /path/to/traces/ --parallel -j 8
 ```
 
 ## 📊 报告内容

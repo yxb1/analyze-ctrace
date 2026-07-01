@@ -69,18 +69,27 @@ else
     git clone "$REPO_URL" "$INSTALL_DIR"
 fi
 
-# ── Step 3: 安装 ctrace_analyzer.py 到 PATH ──────────────────────────────────
+# ── Step 3: 安装分析工具到 PATH ──────────────────────────────────
 
 mkdir -p "$BIN_DIR"
 
-# 如果已存在则先删除旧链接
+# 分析引擎
 if [ -L "$BIN_DIR/ctrace_analyzer" ] || [ -f "$BIN_DIR/ctrace_analyzer" ]; then
     rm -f "$BIN_DIR/ctrace_analyzer"
 fi
-
 ln -s "$INSTALL_DIR/ctrace_analyzer.py" "$BIN_DIR/ctrace_analyzer"
 chmod +x "$INSTALL_DIR/ctrace_analyzer.py"
 info "  ✅ ctrace_analyzer -> $BIN_DIR/ctrace_analyzer"
+
+# CLI 包装
+for script in ctrace-analyze ctrace-batch; do
+    if [ -L "$BIN_DIR/$script" ] || [ -f "$BIN_DIR/$script" ]; then
+        rm -f "$BIN_DIR/$script"
+    fi
+    ln -s "$INSTALL_DIR/bin/$script" "$BIN_DIR/$script"
+    chmod +x "$INSTALL_DIR/bin/$script"
+    info "  ✅ $script -> $BIN_DIR/$script"
+done
 
 # ── Step 4: 检查 PATH ─────────────────────────────────────────────────────────
 
