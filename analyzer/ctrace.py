@@ -14,6 +14,7 @@ Usage:
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
@@ -72,7 +73,10 @@ def main():
         trace = traces[0]
         out = args.output
         if not out:
-            base = os.path.splitext(trace)[0]
+            if re.search(r'\.ctrace\.\d+$', trace):
+                base = trace
+            else:
+                base = os.path.splitext(trace)[0]
             out = f"{base}_report.html"
         print(f"[ctrace] 分析: {os.path.basename(trace)}", file=sys.stderr)
         ok, _ = analyze_one(trace, out, args.json)
@@ -98,7 +102,11 @@ def main():
     # 启动初始批次
     for _ in range(min(max_workers, len(traces))):
         t = next(pending)
-        base = os.path.splitext(os.path.basename(t))[0]
+        trace_name = os.path.basename(t)
+        if re.search(r'\.ctrace\.\d+$', trace_name):
+            base = trace_name
+        else:
+            base = os.path.splitext(trace_name)[0]
         out = os.path.join(out_dir, f"{base}_report.html")
         cmd = [sys.executable, ANALYZER, t, "-o", out]
         if args.json:
@@ -124,7 +132,11 @@ def main():
                 # 补充新进程
                 try:
                     t2 = next(pending)
-                    base2 = os.path.splitext(os.path.basename(t2))[0]
+                    t2_name = os.path.basename(t2)
+                    if re.search(r'\.ctrace\.\d+$', t2_name):
+                        base2 = t2_name
+                    else:
+                        base2 = os.path.splitext(t2_name)[0]
                     out2 = os.path.join(out_dir, f"{base2}_report.html")
                     cmd2 = [sys.executable, ANALYZER, t2, "-o", out2]
                     if args.json:

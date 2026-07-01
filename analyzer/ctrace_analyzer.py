@@ -1156,15 +1156,15 @@ def generate_html_report(report: dict, output_path: str):
 
     # 进程颜色映射
     proc_colors = {}
-    color_palette = ["#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#8b5cf6"]
+    color_palette = ["#6366f1", "#ec4899", "#14b8a6", "#f97316", "#8b5cf6", "#06b6d4", "#84cc16", "#e11d48"]
     proc_idx = 0
     legend_items = ""
 
     FLOW_CHAIN_DIAGRAM = ""
     for pattern, steps in sorted(seen_patterns.items(), key=lambda x: len(x[0])):
         # Build a horizontal flow visualization
-        chain_html = '<div style="margin-bottom:20px;padding:16px;background:#f8fafc;border-radius:8px;">'
-        chain_html += f'<div style="font-size:13px;color:#64748b;margin-bottom:8px;">Flow 模式 ({len(steps)} 步)</div>'
+        chain_html = '<div style="margin-bottom:20px;padding:20px;background:linear-gradient(135deg,#ffffff,#f8fafc);border-radius:12px;border:1px solid #e2e8f0;box-shadow:0 2px 8px rgba(0,0,0,.06);">'
+        chain_html += f'<div style="font-size:13px;font-weight:600;color:#334155;margin-bottom:12px;padding-bottom:8px;border-bottom:2px solid #e2e8f0;">Flow 模式 ({len(steps)} 步)</div>'
 
         # Dot-line diagram
         chain_html += '<div style="display:flex;align-items:center;gap:0;overflow-x:auto;padding:8px 0;">'
@@ -1185,11 +1185,11 @@ def generate_html_report(report: dict, output_path: str):
             chain_html += f'''
             <div style="display:flex;flex-direction:column;align-items:center;min-width:70px;position:relative;">
                 <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">{lat}μs</div>
-                <div style="width:14px;height:14px;border-radius:50%;background:{dot_color};border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.2);" title="{_h(step.get("out_name"))}"></div>
-                <div style="font-size:9px;color:#475569;margin-top:4px;text-align:center;max-width:80px;word-break:break-all;line-height:1.2;">{_h(step.get("out_name"))[:18]}</div>
+                <div style="width:18px;height:18px;border-radius:50%;background:{dot_color};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.15),0 0 0 4px {dot_color}33;" title="{_h(step.get("out_name"))}"></div>
+                <div style="font-size:10px;font-weight:500;color:#1e293b;margin-top:6px;text-align:center;max-width:90px;word-break:break-all;line-height:1.3;">{_h(step.get("out_name"))[:18]}</div>
             </div>'''
             if i < len(steps) - 1:
-                chain_html += '<div style="width:24px;height:2px;background:#cbd5e1;margin:20px 0 0 0;flex-shrink:0;"></div>'
+                chain_html += '<div style="width:32px;height:3px;background:linear-gradient(90deg,#cbd5e1,#94a3b8);margin:22px 0 0 0;flex-shrink:0;border-radius:2px;"></div>'
         # 绘制最后一个目标节点
         if steps:
             last = steps[-1]
@@ -1204,12 +1204,12 @@ def generate_html_report(report: dict, output_path: str):
             <div style="display:flex;flex-direction:column;align-items:center;min-width:70px;position:relative;">
                 <div style="font-size:10px;color:#94a3b8;margin-bottom:2px;">end</div>
                 <div style="width:14px;height:14px;border-radius:50%;background:{last_dot};border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.2);" title="{_h(last.get("in_name"))}"></div>
-                <div style="font-size:9px;color:#475569;margin-top:4px;text-align:center;max-width:80px;word-break:break-all;line-height:1.2;">{_h(last.get("in_name"))[:18]}</div>
+                <div style="font-size:10px;font-weight:500;color:#1e293b;margin-top:6px;text-align:center;max-width:90px;word-break:break-all;line-height:1.3;">{_h(last.get("in_name"))[:18]}</div>
             </div>'''
         chain_html += '</div>'
 
         # Step details table
-        chain_html += '<table style="font-size:11px;margin-top:8px;"><thead><tr><th>#</th><th>源事件</th><th>→ 目标事件</th><th>源耗时(μs)</th><th>目标耗时(μs)</th><th>延迟(μs)</th></tr></thead><tbody>'
+        chain_html += '<table style="font-size:12px;margin-top:12px;border-collapse:collapse;width:100%;"><thead><tr style="background:#f1f5f9;"><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">#</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">→ 目标事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源耗时(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">目标耗时(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">延迟(μs)</th></tr></thead><tbody>'
         for i, step in enumerate(steps, 1):
             chain_html += f'<tr><td>{i}</td><td>{_h(step.get("out_name"))}</td><td>{_h(step.get("in_name"))}</td><td>{_h(step.get("out_dur_us"),"0")}</td><td>{_h(step.get("in_dur_us"),"0")}</td><td>{_h(step.get("latency_us"),"0")}</td></tr>'
         chain_html += '</tbody></table></div>'
@@ -1613,7 +1613,11 @@ def main():
     if args.output:
         html_path = args.output
     else:
-        base = os.path.splitext(args.trace)[0]
+        trace = args.trace
+        if re.search(r'\.ctrace\.\d+$', trace):
+            base = trace
+        else:
+            base = os.path.splitext(trace)[0]
         html_path = f"{base}_report.html"
 
     generate_html_report(report, html_path)
