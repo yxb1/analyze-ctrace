@@ -1192,7 +1192,9 @@ def generate_html_report(report: dict, output_path: str):
                 "avg_lat_us": avg_lat,
                 "max_lat_us": max_lat,
                 "avg_out_dur_us": avg_out,
+                "max_out_dur_us": max(out_durs) if out_durs else 0,
                 "avg_in_dur_us": avg_in,
+                "max_in_dur_us": max(in_durs) if in_durs else 0,
             })
 
         # 计算整条链的统计
@@ -1242,9 +1244,9 @@ def generate_html_report(report: dict, output_path: str):
         chain_html += '</div></div>'
 
         # 聚合统计表（平均/最大）
-        chain_html += '<table style="font-size:12px;margin-top:12px;border-collapse:collapse;width:100%;"><thead><tr style="background:#f1f5f9;"><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">#</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">→ 目标事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">平均延迟(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">最大延迟(μs)</th></tr></thead><tbody>'
+        chain_html += '<table style="font-size:12px;margin-top:12px;border-collapse:collapse;width:100%;"><thead><tr style="background:#f1f5f9;"><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">#</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源耗时均(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">源耗时最大(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">→ 目标事件</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">目标耗时均(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">目标耗时最大(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">延迟均(μs)</th><th style="padding:6px 8px;text-align:left;font-weight:600;color:#475569;">延迟最大(μs)</th></tr></thead><tbody>'
         for i, sa in enumerate(step_aggs, 1):
-            chain_html += f'<tr><td>{i}</td><td>{sa["out_name"]}</td><td>{sa["in_name"]}</td><td>{sa["avg_lat_us"]}</td><td>{sa["max_lat_us"]}</td></tr>'
+            chain_html += f'<tr><td>{i}</td><td>{sa["out_name"]}</td><td>{sa["avg_out_dur_us"]}</td><td>{sa["max_out_dur_us"]}</td><td>{sa["in_name"]}</td><td>{sa["avg_in_dur_us"]}</td><td>{sa["max_in_dur_us"]}</td><td>{sa["avg_lat_us"]}</td><td>{sa["max_lat_us"]}</td></tr>'
         chain_html += '</tbody></table></div>'
         FLOW_CHAIN_DIAGRAM += chain_html
 
